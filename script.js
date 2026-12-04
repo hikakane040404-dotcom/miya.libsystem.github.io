@@ -79,6 +79,37 @@ window.addEventListener('DOMContentLoaded', async function () {
         if (e.target === this) closeBulkModal();
     });
 
+    // 本棚写真登録モーダルの初期化（背景クリック・ドラッグ&ドロップ）
+    const shelfModal = document.getElementById('shelf-modal');
+    if (shelfModal) {
+        shelfModal.addEventListener('click', function (e) {
+            if (e.target === this) closeShelfModal();
+        });
+    }
+    const dropzone = document.getElementById('shelf-dropzone');
+    if (dropzone) {
+        ['dragenter', 'dragover'].forEach(ev => {
+            dropzone.addEventListener(ev, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropzone.classList.add('dragover');
+            });
+        });
+        ['dragleave', 'drop'].forEach(ev => {
+            dropzone.addEventListener(ev, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropzone.classList.remove('dragover');
+            });
+        });
+        dropzone.addEventListener('drop', (e) => {
+            const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+            if (file && file.type && file.type.startsWith('image/')) {
+                loadShelfPhotoFile(file);
+            }
+        });
+    }
+
     // ③ ISBN自動取得（デバウンス付き）─入力後1.2秒で自動実行
     const fIsbn = document.getElementById('f-isbn');
     if (fIsbn) {
@@ -1450,3 +1481,695 @@ function cleanAuthorName(authors) {
 
 // グローバルに公開
 window.openDetail = openDetail;
+
+// ========================================
+// 📷 本棚写真からAI蔵書登録 (Gemini Vision + 書誌照合)
+// ========================================
+const shelfState = {
+    photoDataUrl: null,
+    items: [],
+    analyzing: false,
+    modelUsed: '',
+    uidSeq: 1
+};
+
+function escHtml(str) {
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function normalizeBookKey(str) {
+    return String(str || '')
+        .toLowerCase()
+        .replace(/[！-～]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0))
+        .replace(/[\s　・：:／/\-―－—「」『』()（）\[\]【】、。,.!！?？]/g, '');
+}
+
+function findExistingDuplicates(isbn, title) {
+    const cleanIsbn = String(isbn || '').replace(/[^0-9Xx]/g, '');
+    const normTitle = normalizeBookKey(title);
+    if (!cleanIsbn && !normTitle) return [];
+    return books.filter(b => {
+        const bIsbn = String(b.isbn || '').replace(/[^0-9Xx]/g, '');
+        if (cleanIsbn && bIsbn && bIsbn === cleanIsbn) return true;
+        if (normTitle && normTitle.length >= 3) {
+            const bTitle = normalizeBookKey(b.title);
+            if (bTitle && bTitle === normTitle) return true;
+        }
+        return false;
+    });
+}
+
+function setShelfStepIndicator(step) {
+    for (let i = 1; i <= 3; i++) {
+        const el = document.getElementById(`shelf-ind-${i}`);
+        if (!el) continue;
+        el.classList.remove('active', 'done');
+        if (i < step) el.classList.add('done');
+        else if (i === step) el.classList.add('active');
+    }
+}
+
+function showShelfError(htmlMsg) {
+    const box = document.getElementById('shelf-error-box');
+    if (!box) return;
+    if (!htmlMsg) {
+        box.style.display = 'none';
+        box.innerHTML = '';
+        return;
+    }
+    box.innerHTML = htmlMsg;
+    box.style.display = 'block';
+}
+
+function openShelfModal() {
+    const modal = document.getElementById('shelf-modal');
+    if (!modal) return;
+    showShelfError('');
+    if (shelfState.items.length > 0) {
+        showShelfReviewStep();
+    } else {
+        showShelfUploadStep();
+    }
+    modal.classList.add('active');
+}
+
+function closeShelfModal() {
+    if (shelfState.analyzing) {
+        toast('AI解析中です。完了までもう少しお待ちください');
+        return;
+    }
+    const modal = document.getElementById('shelf-modal');
+    if (modal) modal.classList.remove('active');
+}
+
+function showShelfUploadStep() {
+    document.getElementById('shelf-step-upload').style.display = 'block';
+    document.getElementById('shelf-loading').style.display = 'none';
+    document.getElementById('shelf-step-review').style.display = 'none';
+    const backBtn = document.getElementById('shelf-back-to-review-btn');
+    if (backBtn) backBtn.style.display = shelfState.items.length > 0 ? 'inline-flex' : 'none';
+    setShelfStepIndicator(1);
+}
+
+function showShelfReviewStep() {
+    document.getElementById('shelf-step-upload').style.display = 'none';
+    document.getElementById('shelf-loading').style.display = 'none';
+    document.getElementById('shelf-step-review').style.display = 'block';
+    setShelfStepIndicator(2);
+    renderShelfList();
+}
+
+function openShelfAddMorePhoto() {
+    showShelfError('');
+    resetShelfPhoto();
+    showShelfUploadStep();
+}
+
+function resetShelfPhoto() {
+    shelfState.photoDataUrl = null;
+    const camIn = document.getElementById('shelf-cam-input');
+    const fileIn = document.getElementById('shelf-file-input');
+    if (camIn) camIn.value = '';
+    if (fileIn) fileIn.value = '';
+    document.getElementById('shelf-upload-placeholder').style.display = 'block';
+    document.getElementById('shelf-preview-wrap').style.display = 'none';
+    document.getElementById('shelf-preview-img').src = '';
+    const btn = document.getElementById('shelf-analyze-btn');
+    if (btn) btn.disabled = true;
+}
+
+function confirmResetShelfAll() {
+    if (shelfState.items.length > 0 && !confirm('読み取った候補リストをクリアして最初からやり直しますか？')) return;
+    shelfState.items = [];
+    shelfState.modelUsed = '';
+    showShelfError('');
+    resetShelfPhoto();
+    showShelfUploadStep();
+}
+
+function onShelfPhotoSelect(input) {
+    const file = input && input.files && input.files[0];
+    if (!file) return;
+    loadShelfPhotoFile(file);
+}
+
+function loadShelfPhotoFile(file) {
+    showShelfError('');
+    const reader = new FileReader();
+    reader.onload = function (e) {
+        compressShelfImage(e.target.result, 0, (compressedUrl) => {
+            shelfState.photoDataUrl = compressedUrl;
+            document.getElementById('shelf-preview-img').src = compressedUrl;
+            document.getElementById('shelf-upload-placeholder').style.display = 'none';
+            document.getElementById('shelf-preview-wrap').style.display = 'flex';
+            const btn = document.getElementById('shelf-analyze-btn');
+            if (btn) btn.disabled = false;
+        });
+    };
+    reader.readAsDataURL(file);
+}
+
+/**
+ * スマホの高解像度写真を背表紙が読める画質を保ちつつリサイズ＆圧縮（最大長辺1600px）
+ */
+function compressShelfImage(dataUrl, rotateDeg, callback) {
+    const img = new Image();
+    img.onload = function () {
+        const MAX_DIM = 1600;
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        const scale = Math.min(1, MAX_DIM / Math.max(w, h));
+        w = Math.round(w * scale);
+        h = Math.round(h * scale);
+
+        const canvas = document.createElement('canvas');
+        const rad = (rotateDeg % 360) * Math.PI / 180;
+        const swap = Math.abs(rotateDeg % 180) === 90;
+        canvas.width = swap ? h : w;
+        canvas.height = swap ? w : h;
+
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate(rad);
+        ctx.drawImage(img, -w / 2, -h / 2, w, h);
+
+        callback(canvas.toDataURL('image/jpeg', 0.86));
+    };
+    img.onerror = function () {
+        toast('画像の読み込みに失敗しました');
+    };
+    img.src = dataUrl;
+}
+
+function rotateShelfPhoto() {
+    if (!shelfState.photoDataUrl) return;
+    compressShelfImage(shelfState.photoDataUrl, 90, (rotatedUrl) => {
+        shelfState.photoDataUrl = rotatedUrl;
+        document.getElementById('shelf-preview-img').src = rotatedUrl;
+    });
+}
+
+function openShelfLightbox() {
+    if (!shelfState.photoDataUrl) return;
+    const lb = document.getElementById('shelf-photo-lightbox');
+    const img = document.getElementById('shelf-lightbox-img');
+    if (img) img.src = shelfState.photoDataUrl;
+    if (lb) lb.classList.add('active');
+}
+
+function closeShelfLightbox() {
+    const lb = document.getElementById('shelf-photo-lightbox');
+    if (lb) lb.classList.remove('active');
+}
+
+function setShelfLoadingProgress(percent, title, sub) {
+    const bar = document.getElementById('shelf-progress-bar');
+    const t = document.getElementById('shelf-loading-title');
+    const s = document.getElementById('shelf-loading-sub');
+    if (bar) bar.style.width = `${Math.max(5, Math.min(100, percent))}%`;
+    if (t && title) t.textContent = title;
+    if (s && sub !== undefined) s.textContent = sub;
+}
+
+async function analyzeShelfPhoto() {
+    if (!shelfState.photoDataUrl || shelfState.analyzing) return;
+
+    shelfState.analyzing = true;
+    showShelfError('');
+    document.getElementById('shelf-step-upload').style.display = 'none';
+    document.getElementById('shelf-step-review').style.display = 'none';
+    document.getElementById('shelf-loading').style.display = 'flex';
+    setShelfLoadingProgress(18, '1/2 AIが本棚の背表紙を読み取っています...', 'タイトル・著者・出版社を抽出中（数秒〜十数秒）');
+
+    try {
+        // Step 1: Gemini Vision API で背表紙リスト抽出
+        const ocrRes = await callGAS('recognizeBookshelf', {
+            base64: shelfState.photoDataUrl,
+            mimeType: 'image/jpeg'
+        });
+
+        if (!ocrRes || !ocrRes.success) {
+            if (ocrRes && ocrRes.code === 'NO_API_KEY') {
+                showShelfError(
+                    `<b><i class="fas fa-key"></i> Gemini APIキーの初期設定が必要です</b>` +
+                    `<ol>` +
+                    `<li><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:#4338ca;font-weight:700">Google AI Studio</a> で無料の API キーを作成</li>` +
+                    `<li>GAS エディタを開き、左メニューの <b>「プロジェクトの設定（歯車）」</b> → <b>「スクリプト プロパティ」</b> を開く</li>` +
+                    `<li>プロパティ名 <code>GEMINI_API_KEY</code> に作成したキーを保存</li>` +
+                    `<li>新しいデプロイ（または既存デプロイの更新）を行わなくても、プロパティ保存後すぐ利用できます</li>` +
+                    `</ol>`
+                );
+            } else {
+                showShelfError(`<b><i class="fas fa-exclamation-triangle"></i> 解析エラー:</b> ${escHtml((ocrRes && ocrRes.message) || '通信に失敗しました')}`);
+            }
+            shelfState.analyzing = false;
+            showShelfUploadStep();
+            return;
+        }
+
+        const recognizedBooks = ocrRes.books || [];
+        shelfState.modelUsed = ocrRes.model || '';
+
+        if (recognizedBooks.length === 0) {
+            showShelfError('<b><i class="fas fa-info-circle"></i> 本のタイトルを読み取れませんでした。</b><br>もう少し本棚に近づき、背表紙の文字が正面からはっきり写るように撮影してみてください。');
+            shelfState.analyzing = false;
+            showShelfUploadStep();
+            return;
+        }
+
+        // Step 2: 抽出されたタイトルを3冊ずつチャンクで書誌照合（Google Books + NDL + OpenBD）
+        const CHUNK_SIZE = 3;
+        const total = recognizedBooks.length;
+        const newItems = [];
+
+        for (let i = 0; i < total; i += CHUNK_SIZE) {
+            const chunk = recognizedBooks.slice(i, i + CHUNK_SIZE);
+            const doneCount = Math.min(i + chunk.length, total);
+            const pct = 28 + Math.round((i / total) * 67);
+            setShelfLoadingProgress(
+                pct,
+                `2/2 書誌情報・ISBNを検索しています... (${Math.min(i + 1, total)}〜${doneCount} / ${total}冊)`,
+                'Google Books・国立国会図書館(NDL)・OpenBD と照合中'
+            );
+
+            const searchRes = await callGAS('searchBooksByTitlesBulk', { items: chunk });
+            const matchedList = (searchRes && searchRes.success && searchRes.results) ? searchRes.results : chunk.map(b => ({ recognized: b, candidates: [] }));
+
+            matchedList.forEach(entry => {
+                newItems.push(buildShelfItem(entry.recognized, entry.candidates || []));
+            });
+        }
+
+        setShelfLoadingProgress(100, '完了しました！', `${newItems.length}冊の候補を作成しました`);
+
+        // 既存リストに追加（別の写真を追加した場合も保持）
+        shelfState.items = shelfState.items.concat(newItems);
+
+        // ミニプレビューに最新写真を反映
+        const mini = document.getElementById('shelf-mini-img');
+        if (mini && shelfState.photoDataUrl) mini.src = shelfState.photoDataUrl;
+
+        shelfState.analyzing = false;
+        showShelfReviewStep();
+        toast(`${newItems.length}冊を読み取りました`);
+    } catch (err) {
+        console.error('analyzeShelfPhoto error:', err);
+        showShelfError(`<b><i class="fas fa-exclamation-triangle"></i> エラー:</b> ${escHtml(err.toString())}`);
+        shelfState.analyzing = false;
+        showShelfUploadStep();
+    }
+}
+
+function buildShelfItem(recognized, candidates) {
+    const rec = {
+        title: (recognized && recognized.title) || '',
+        author: cleanAuthorName((recognized && recognized.author) || ''),
+        publisher: (recognized && recognized.publisher) || '',
+        confidence: (recognized && recognized.confidence) || 'medium'
+    };
+
+    const cleanCands = (candidates || []).map(c => ({
+        source: c.source || '',
+        isbn: String(c.isbn || '').replace(/[^0-9Xx]/g, ''),
+        title: c.title || '',
+        author: cleanAuthorName(c.author || ''),
+        publisher: c.publisher || '',
+        publishedDate: String(c.publishedDate || '').substring(0, 4),
+        thumbnail: (c.thumbnail || '').replace(/^http:/, 'https:'),
+        description: c.description || '',
+        score: c.score || 0
+    }));
+
+    // スコア45以上の最有力候補があれば自動採用、なければ認識結果をベースにする
+    const hasStrongMatch = cleanCands.length > 0 && cleanCands[0].score >= 45;
+    const selectedIdx = hasStrongMatch ? 0 : -1;
+    const data = selectedIdx >= 0
+        ? { ...cleanCands[0] }
+        : {
+            isbn: '',
+            title: rec.title,
+            author: rec.author,
+            publisher: rec.publisher,
+            publishedDate: '',
+            thumbnail: '',
+            description: ''
+        };
+
+    const dups = findExistingDuplicates(data.isbn, data.title);
+
+    return {
+        uid: 'sh_' + (shelfState.uidSeq++),
+        checked: dups.length === 0 && Boolean(data.title),
+        copies: 1,
+        recognized: rec,
+        candidates: cleanCands,
+        selectedCandidateIdx: selectedIdx,
+        data,
+        searchQuery: rec.title,
+        editing: !hasStrongMatch,
+        searching: false
+    };
+}
+
+function renderShelfList() {
+    const listEl = document.getElementById('shelf-book-list');
+    if (!listEl) return;
+
+    if (!shelfState.items.length) {
+        listEl.innerHTML = '<div style="text-align:center;color:var(--muted);padding:28px;font-size:.86rem">候補リストが空です。「別の写真を追加」または「1冊手動追加」から追加してください。</div>';
+        updateShelfSummaryUI();
+        return;
+    }
+
+    listEl.innerHTML = '';
+    shelfState.items.forEach(item => {
+        const dups = findExistingDuplicates(item.data.isbn, item.data.title);
+        const isDup = dups.length > 0;
+        const confMap = {
+            high: { cls: 'shelf-badge-high', label: '認識: 高' },
+            medium: { cls: 'shelf-badge-medium', label: '認識: 中' },
+            low: { cls: 'shelf-badge-low', label: '認識: 要確認' },
+            manual: { cls: 'shelf-badge-src', label: '手動追加' }
+        };
+        const conf = confMap[item.recognized.confidence] || confMap.medium;
+        const matchedSource = item.selectedCandidateIdx >= 0 && item.candidates[item.selectedCandidateIdx]
+            ? item.candidates[item.selectedCandidateIdx].source : '';
+
+        const card = document.createElement('div');
+        card.className = `shelf-item ${item.checked ? 'selected' : 'unchecked'} ${isDup ? 'is-dup' : ''}`;
+
+        const thumbHtml = item.data.thumbnail
+            ? `<img src="${escHtml(item.data.thumbnail)}" class="shelf-item-thumb" alt="表紙" onerror="this.style.display='none'">`
+            : `<div class="shelf-item-thumb-ph"><i class="fas fa-book"></i></div>`;
+
+        let badgesHtml = `<span class="shelf-badge ${conf.cls}">${conf.label}</span>`;
+        if (matchedSource) {
+            badgesHtml += `<span class="shelf-badge shelf-badge-src"><i class="fas fa-check"></i> ${escHtml(matchedSource)}</span>`;
+        } else {
+            badgesHtml += `<span class="shelf-badge shelf-badge-nomatch">書誌未一致（認識テキスト使用）</span>`;
+        }
+        if (isDup) {
+            badgesHtml += `<span class="shelf-badge shelf-badge-dup"><i class="fas fa-exclamation-triangle"></i> 既に${dups.length}冊登録済</span>`;
+        }
+
+        const metaParts = [
+            item.data.author || '著者不明',
+            item.data.publisher,
+            item.data.publishedDate ? `${item.data.publishedDate}年` : '',
+            item.data.isbn ? `ISBN: ${item.data.isbn}` : ''
+        ].filter(Boolean);
+
+        // 候補切り替えセレクト
+        let candOptions = `<option value="-1" ${item.selectedCandidateIdx === -1 ? 'selected' : ''}>✏️ 認識テキスト / 手動入力を使用</option>`;
+        item.candidates.forEach((c, ci) => {
+            const label = `${c.title}${c.author ? ' / ' + c.author : ''}${c.publishedDate ? ' (' + c.publishedDate + ')' : ''}${c.isbn ? ' [ISBN有]' : ''}`;
+            candOptions += `<option value="${ci}" ${item.selectedCandidateIdx === ci ? 'selected' : ''}>候補${ci + 1}: ${escHtml(label.substring(0, 65))}</option>`;
+        });
+
+        const recognizedLine = item.recognized.title && item.recognized.title !== item.data.title
+            ? `<div class="shelf-item-recognized"><i class="fas fa-eye"></i> AI読取: ${escHtml(item.recognized.title)}${item.recognized.author ? ' / ' + escHtml(item.recognized.author) : ''}</div>`
+            : '';
+
+        const drawerHtml = item.editing ? `
+            <div class="shelf-edit-drawer">
+                <div class="shelf-research-row">
+                    <input type="text" id="shelf-q-${item.uid}" value="${escHtml(item.searchQuery || item.data.title)}"
+                        placeholder="タイトルを修正して書誌を再検索..."
+                        oninput="updateShelfQuery('${item.uid}', this.value)"
+                        onkeydown="if(event.key==='Enter'){event.preventDefault();researchShelfItem('${item.uid}');}">
+                    <button type="button" class="btn btn-primary shelf-mini-action" onclick="researchShelfItem('${item.uid}')" ${item.searching ? 'disabled' : ''}>
+                        <i class="fas ${item.searching ? 'fa-spinner fa-spin' : 'fa-search'}"></i>&nbsp;再検索
+                    </button>
+                </div>
+                <div class="shelf-edit-grid">
+                    <div class="shelf-edit-field full">
+                        <label>タイトル（必須）</label>
+                        <input type="text" value="${escHtml(item.data.title)}" oninput="updateShelfField('${item.uid}','title',this.value)">
+                    </div>
+                    <div class="shelf-edit-field">
+                        <label>著者</label>
+                        <input type="text" value="${escHtml(item.data.author)}" oninput="updateShelfField('${item.uid}','author',this.value)">
+                    </div>
+                    <div class="shelf-edit-field">
+                        <label>出版社</label>
+                        <input type="text" value="${escHtml(item.data.publisher)}" oninput="updateShelfField('${item.uid}','publisher',this.value)">
+                    </div>
+                    <div class="shelf-edit-field">
+                        <label>発行年</label>
+                        <input type="text" value="${escHtml(item.data.publishedDate)}" placeholder="例: 2024" oninput="updateShelfField('${item.uid}','publishedDate',this.value)">
+                    </div>
+                    <div class="shelf-edit-field">
+                        <label>ISBN</label>
+                        <input type="text" value="${escHtml(item.data.isbn)}" placeholder="978..." oninput="updateShelfField('${item.uid}','isbn',this.value)">
+                    </div>
+                </div>
+            </div>
+        ` : '';
+
+        card.innerHTML = `
+            <div class="shelf-item-head">
+                <input type="checkbox" class="shelf-item-check" ${item.checked ? 'checked' : ''} onchange="toggleShelfItemCheck('${item.uid}', this.checked)">
+                ${thumbHtml}
+                <div class="shelf-item-body">
+                    <div class="shelf-item-badges">${badgesHtml}</div>
+                    <div class="shelf-item-title">${escHtml(item.data.title || '（タイトル未入力）')}</div>
+                    <div class="shelf-item-meta">${escHtml(metaParts.join(' ／ '))}</div>
+                    ${recognizedLine}
+                </div>
+                <div class="shelf-item-right">
+                    <button type="button" class="shelf-del-btn" onclick="removeShelfItem('${item.uid}')" title="候補から削除">&times;</button>
+                    <div class="shelf-copies-mini" title="登録冊数">
+                        <button type="button" onclick="changeShelfCopies('${item.uid}', -1)">−</button>
+                        <span>${item.copies}冊</span>
+                        <button type="button" onclick="changeShelfCopies('${item.uid}', 1)">＋</button>
+                    </div>
+                </div>
+            </div>
+            <div class="shelf-item-controls">
+                <select class="shelf-cand-select" onchange="selectShelfCandidate('${item.uid}', this.value)">
+                    ${candOptions}
+                </select>
+                <button type="button" class="btn btn-outline shelf-mini-action" onclick="toggleShelfEdit('${item.uid}')">
+                    <i class="fas ${item.editing ? 'fa-chevron-up' : 'fa-pen'}"></i>&nbsp;${item.editing ? '閉じる' : '修正・再検索'}
+                </button>
+            </div>
+            ${drawerHtml}
+        `;
+        listEl.appendChild(card);
+    });
+
+    updateShelfSummaryUI();
+}
+
+function updateShelfSummaryUI() {
+    const totalItems = shelfState.items.length;
+    const selectedItems = shelfState.items.filter(it => it.checked && String(it.data.title || '').trim());
+    const totalCopies = selectedItems.reduce((acc, it) => acc + (it.copies || 1), 0);
+    const dupCount = shelfState.items.filter(it => findExistingDuplicates(it.data.isbn, it.data.title).length > 0).length;
+
+    const sumEl = document.getElementById('shelf-review-summary');
+    if (sumEl) {
+        sumEl.textContent = `${totalItems}冊を検出（${selectedItems.length}件・計${totalCopies}冊を選択中）`;
+    }
+
+    const selectAllEl = document.getElementById('shelf-select-all');
+    if (selectAllEl) {
+        selectAllEl.checked = totalItems > 0 && selectedItems.length === totalItems;
+        selectAllEl.indeterminate = selectedItems.length > 0 && selectedItems.length < totalItems;
+    }
+
+    const dupEl = document.getElementById('shelf-dup-notice');
+    if (dupEl) {
+        if (dupCount > 0) {
+            dupEl.innerHTML = `<i class="fas fa-exclamation-triangle"></i> ${dupCount}件は既に登録済み（初期チェックOFF）`;
+            dupEl.style.display = 'inline-block';
+        } else {
+            dupEl.style.display = 'none';
+        }
+    }
+
+    const regBtn = document.getElementById('shelf-register-btn');
+    if (regBtn) {
+        regBtn.disabled = totalCopies === 0;
+        regBtn.innerHTML = `<i class="fas fa-check-circle"></i>&nbsp;選択した ${totalCopies} 冊を登録する`;
+    }
+}
+
+function toggleShelfSelectAll(checked) {
+    shelfState.items.forEach(it => { it.checked = Boolean(checked); });
+    renderShelfList();
+}
+
+function toggleShelfItemCheck(uid, checked) {
+    const it = shelfState.items.find(x => x.uid === uid);
+    if (!it) return;
+    it.checked = Boolean(checked);
+    renderShelfList();
+}
+
+function changeShelfCopies(uid, delta) {
+    const it = shelfState.items.find(x => x.uid === uid);
+    if (!it) return;
+    it.copies = Math.max(1, Math.min(20, (it.copies || 1) + delta));
+    renderShelfList();
+}
+
+function removeShelfItem(uid) {
+    shelfState.items = shelfState.items.filter(x => x.uid !== uid);
+    renderShelfList();
+}
+
+function toggleShelfEdit(uid) {
+    const it = shelfState.items.find(x => x.uid === uid);
+    if (!it) return;
+    it.editing = !it.editing;
+    renderShelfList();
+}
+
+function updateShelfQuery(uid, val) {
+    const it = shelfState.items.find(x => x.uid === uid);
+    if (it) it.searchQuery = val;
+}
+
+function updateShelfField(uid, field, val) {
+    const it = shelfState.items.find(x => x.uid === uid);
+    if (!it) return;
+    it.data[field] = val;
+    if (field === 'title') {
+        it.searchQuery = val;
+    }
+    updateShelfSummaryUI();
+}
+
+function selectShelfCandidate(uid, idxStr) {
+    const it = shelfState.items.find(x => x.uid === uid);
+    if (!it) return;
+    const idx = parseInt(idxStr, 10);
+    it.selectedCandidateIdx = idx;
+    if (idx >= 0 && it.candidates[idx]) {
+        it.data = { ...it.candidates[idx] };
+    } else {
+        it.data = {
+            isbn: '',
+            title: it.recognized.title || it.data.title || '',
+            author: it.recognized.author || '',
+            publisher: it.recognized.publisher || '',
+            publishedDate: '',
+            thumbnail: '',
+            description: ''
+        };
+    }
+    const dups = findExistingDuplicates(it.data.isbn, it.data.title);
+    if (dups.length > 0) it.checked = false;
+    renderShelfList();
+}
+
+async function researchShelfItem(uid) {
+    const it = shelfState.items.find(x => x.uid === uid);
+    if (!it || it.searching) return;
+    const q = String(it.searchQuery || it.data.title || '').trim();
+    if (!q) {
+        toast('検索するタイトルを入力してください');
+        return;
+    }
+    it.searching = true;
+    renderShelfList();
+
+    const res = await callGAS('searchBookByTitle', { title: q });
+    it.searching = false;
+
+    if (res && res.success && res.candidates && res.candidates.length > 0) {
+        it.candidates = res.candidates.map(c => ({
+            source: c.source || '',
+            isbn: String(c.isbn || '').replace(/[^0-9Xx]/g, ''),
+            title: c.title || '',
+            author: cleanAuthorName(c.author || ''),
+            publisher: c.publisher || '',
+            publishedDate: String(c.publishedDate || '').substring(0, 4),
+            thumbnail: (c.thumbnail || '').replace(/^http:/, 'https:'),
+            description: c.description || '',
+            score: c.score || 0
+        }));
+        it.selectedCandidateIdx = 0;
+        it.data = { ...it.candidates[0] };
+        const dups = findExistingDuplicates(it.data.isbn, it.data.title);
+        it.checked = dups.length === 0;
+        toast(`${it.candidates.length}件の候補が見つかりました`);
+    } else {
+        toast('該当する書誌が見つかりませんでした。手動入力のまま登録できます');
+    }
+    renderShelfList();
+}
+
+function addManualShelfRow() {
+    const newItem = {
+        uid: 'sh_' + (shelfState.uidSeq++),
+        checked: true,
+        copies: 1,
+        recognized: { title: '', author: '', publisher: '', confidence: 'manual' },
+        candidates: [],
+        selectedCandidateIdx: -1,
+        data: { isbn: '', title: '', author: '', publisher: '', publishedDate: '', thumbnail: '', description: '' },
+        searchQuery: '',
+        editing: true,
+        searching: false
+    };
+    shelfState.items.unshift(newItem);
+    renderShelfList();
+    setTimeout(() => {
+        const inp = document.getElementById(`shelf-q-${newItem.uid}`);
+        if (inp) inp.focus();
+    }, 50);
+}
+
+async function saveShelfBooks() {
+    const selected = shelfState.items.filter(it => it.checked && String(it.data.title || '').trim());
+    if (!selected.length) {
+        toast('登録する本を1冊以上選択してください');
+        return;
+    }
+
+    const booksPayload = [];
+    selected.forEach(it => {
+        const count = Math.max(1, it.copies || 1);
+        for (let c = 0; c < count; c++) {
+            booksPayload.push({
+                isbn: String(it.data.isbn || '').trim(),
+                title: String(it.data.title || '').trim(),
+                author: cleanAuthorName(it.data.author || ''),
+                publisher: String(it.data.publisher || '').trim(),
+                publishedDate: String(it.data.publishedDate || '').trim(),
+                thumbnail: String(it.data.thumbnail || '').trim(),
+                description: String(it.data.description || '').trim()
+            });
+        }
+    });
+
+    const btn = document.getElementById('shelf-register-btn');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i>&nbsp;${booksPayload.length}冊を登録中...`;
+    }
+    setShelfStepIndicator(3);
+
+    const res = await callGAS('addBooksBulk', booksPayload);
+    if (res && res.success) {
+        toast(`${booksPayload.length}冊を蔵書に登録しました！`);
+        shelfState.items = [];
+        resetShelfPhoto();
+        clearCache();
+        closeShelfModal();
+        await fetchData(true);
+    } else {
+        alert('登録に失敗しました: ' + ((res && res.message) || '不明なエラー'));
+        setShelfStepIndicator(2);
+        updateShelfSummaryUI();
+    }
+}

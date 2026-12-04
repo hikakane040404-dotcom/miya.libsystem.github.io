@@ -183,15 +183,16 @@
             </div>
             <!-- 蔵書管理パネル -->
             <div id="admin-panel-books">
-                <div style="display:flex;gap:12px;margin-bottom:16px;max-width:500px">
-                    <button class="btn btn-primary"
-                        style="flex:1;min-width:140px;height:42px;display:flex;align-items:center;justify-content:center;gap:8px"
-                        onclick="openAddModal()">
-                        <i class="fas fa-plus"></i> 新規登録</button>
-                    <button class="btn btn-outline"
-                        style="flex:1;min-width:140px;height:42px;display:flex;align-items:center;justify-content:center;gap:8px"
-                        onclick="openBulkModal()">
-                        <i class="fas fa-barcode"></i> 一括登録</button>
+                <div class="admin-action-bar">
+                    <button class="btn btn-primary admin-action-btn" onclick="openAddModal()">
+                        <i class="fas fa-plus"></i> 新規登録
+                    </button>
+                    <button class="btn btn-outline admin-action-btn" onclick="openBulkModal()">
+                        <i class="fas fa-barcode"></i> ISBN一括登録
+                    </button>
+                    <button class="btn btn-ai admin-action-btn" onclick="openShelfModal()">
+                        <i class="fas fa-camera-retro"></i> 本棚写真から登録
+                    </button>
                 </div>
                 <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
                     <div style="flex:1;position:relative;min-width:160px">
@@ -485,6 +486,146 @@
                 </p>
             </div>
             <div id="d-actions" style="display:flex;flex-direction:column;gap:12px"></div>
+        </div>
+    </div>
+
+    <!-- 本棚写真からAI蔵書登録モーダル -->
+    <div class="modal-overlay" id="shelf-modal">
+        <div class="modal shelf-modal">
+            <div class="shelf-header">
+                <div>
+                    <h3 class="shelf-title"><i class="fas fa-wand-magic-sparkles"></i> 本棚写真から蔵書登録</h3>
+                    <p class="shelf-subtitle">本棚や背表紙を撮るだけでAIが書名を読み取り、書誌情報を自動照合します</p>
+                </div>
+                <button type="button" class="shelf-close-btn" onclick="closeShelfModal()" aria-label="閉じる">&times;</button>
+            </div>
+
+            <!-- ステップ表示 -->
+            <div class="shelf-steps">
+                <div class="shelf-step active" id="shelf-ind-1">
+                    <span class="shelf-step-num">1</span>
+                    <span>写真を撮影・選択</span>
+                </div>
+                <div class="shelf-step-line"></div>
+                <div class="shelf-step" id="shelf-ind-2">
+                    <span class="shelf-step-num">2</span>
+                    <span>認識結果を確認</span>
+                </div>
+                <div class="shelf-step-line"></div>
+                <div class="shelf-step" id="shelf-ind-3">
+                    <span class="shelf-step-num">3</span>
+                    <span>まとめて登録</span>
+                </div>
+            </div>
+
+            <!-- エラー・APIキー設定ガイド表示 -->
+            <div id="shelf-error-box" class="shelf-error-box" style="display:none"></div>
+
+            <!-- Step 1: 写真アップロード -->
+            <div id="shelf-step-upload">
+                <div class="shelf-dropzone" id="shelf-dropzone">
+                    <div id="shelf-upload-placeholder" class="shelf-upload-placeholder">
+                        <div class="shelf-upload-icon">
+                            <i class="fas fa-camera-retro"></i>
+                        </div>
+                        <div class="shelf-upload-lead">本棚の写真を撮影または選択してください</div>
+                        <div class="shelf-upload-hint">縦書きの背表紙・複数冊まとめての撮影に対応しています</div>
+                        <div class="shelf-upload-btns">
+                            <button type="button" class="btn btn-primary" onclick="document.getElementById('shelf-cam-input').click()">
+                                <i class="fas fa-camera"></i>&nbsp;カメラで撮影
+                            </button>
+                            <button type="button" class="btn btn-outline" onclick="document.getElementById('shelf-file-input').click()">
+                                <i class="fas fa-images"></i>&nbsp;写真を選ぶ
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="shelf-preview-wrap" class="shelf-preview-wrap" style="display:none">
+                        <img id="shelf-preview-img" src="" alt="本棚写真プレビュー">
+                        <div class="shelf-preview-tools">
+                            <button type="button" class="btn btn-outline shelf-tool-btn" onclick="rotateShelfPhoto()">
+                                <i class="fas fa-rotate-right"></i>&nbsp;90°回転
+                            </button>
+                            <button type="button" class="btn btn-outline shelf-tool-btn" onclick="resetShelfPhoto()">
+                                <i class="fas fa-redo"></i>&nbsp;写真を変える
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <input type="file" id="shelf-cam-input" accept="image/*" capture="environment" onchange="onShelfPhotoSelect(this)" style="display:none">
+                <input type="file" id="shelf-file-input" accept="image/*" onchange="onShelfPhotoSelect(this)" style="display:none">
+
+                <div class="shelf-tips">
+                    <i class="fas fa-lightbulb"></i>
+                    <span><b>認識精度を上げるコツ:</b> 背表紙の文字が正面から読めるように撮影し、1枚あたり10〜20冊程度に分けて撮ると高精度に読み取れます。</span>
+                </div>
+
+                <div class="shelf-step1-actions">
+                    <button type="button" class="btn btn-outline" id="shelf-back-to-review-btn" style="display:none" onclick="showShelfReviewStep()">
+                        <i class="fas fa-arrow-left"></i>&nbsp;確認リストに戻る
+                    </button>
+                    <button type="button" class="btn btn-ai shelf-analyze-btn" id="shelf-analyze-btn" onclick="analyzeShelfPhoto()" disabled>
+                        <i class="fas fa-wand-magic-sparkles"></i>&nbsp;AIで本を読み取る
+                    </button>
+                </div>
+            </div>
+
+            <!-- 解析中ローディング -->
+            <div id="shelf-loading" class="shelf-loading" style="display:none">
+                <div class="spinner"></div>
+                <div id="shelf-loading-title" class="shelf-loading-title">AIが本棚の背表紙を読み取っています...</div>
+                <div id="shelf-loading-sub" class="shelf-loading-sub">写真に含まれる本のタイトル・著者名を抽出中（数秒〜十数秒）</div>
+                <div class="shelf-progress-track">
+                    <div id="shelf-progress-bar" class="shelf-progress-bar" style="width:15%"></div>
+                </div>
+            </div>
+
+            <!-- Step 2: 認識結果の確認・修正 -->
+            <div id="shelf-step-review" style="display:none">
+                <div class="shelf-review-top">
+                    <div class="shelf-photo-mini" onclick="openShelfLightbox()" title="クリックして写真を拡大">
+                        <img id="shelf-mini-img" src="" alt="撮影写真">
+                        <span class="shelf-mini-zoom"><i class="fas fa-search-plus"></i> 拡大</span>
+                    </div>
+                    <div class="shelf-review-top-info">
+                        <div class="shelf-review-summary" id="shelf-review-summary">0冊を検出しました</div>
+                        <div class="shelf-review-top-btns">
+                            <button type="button" class="btn btn-outline shelf-sm-btn" onclick="openShelfAddMorePhoto()">
+                                <i class="fas fa-camera"></i>&nbsp;別の写真を追加
+                            </button>
+                            <button type="button" class="btn btn-outline shelf-sm-btn" onclick="addManualShelfRow()">
+                                <i class="fas fa-plus"></i>&nbsp;1冊手動追加
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="shelf-toolbar">
+                    <label class="shelf-check-all">
+                        <input type="checkbox" id="shelf-select-all" onchange="toggleShelfSelectAll(this.checked)">
+                        <span>すべて選択 / 解除</span>
+                    </label>
+                    <div id="shelf-dup-notice" class="shelf-dup-notice" style="display:none"></div>
+                </div>
+
+                <div id="shelf-book-list" class="shelf-book-list"></div>
+
+                <div class="shelf-footer">
+                    <button type="button" class="btn btn-outline" onclick="confirmResetShelfAll()">最初からやり直す</button>
+                    <button type="button" class="btn btn-primary shelf-register-btn" id="shelf-register-btn" onclick="saveShelfBooks()">
+                        <i class="fas fa-check-circle"></i>&nbsp;選択した 0 冊を登録する
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 本棚写真拡大プレビュー -->
+    <div class="modal-overlay" id="shelf-photo-lightbox" onclick="closeShelfLightbox()">
+        <div class="shelf-lightbox-inner" onclick="event.stopPropagation()">
+            <button type="button" class="shelf-lightbox-close" onclick="closeShelfLightbox()">&times;</button>
+            <img id="shelf-lightbox-img" src="" alt="撮影写真拡大">
         </div>
     </div>
 

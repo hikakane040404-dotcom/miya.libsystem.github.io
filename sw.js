@@ -1,5 +1,5 @@
 // 宮本研 蔵書管理システム Service Worker (PWA)
-const CACHE_NAME = 'miyamoto-lab-library-v4';
+const CACHE_NAME = 'miyamoto-lab-library-v5';
 const APP_SHELL = [
     './',
     './index.html',

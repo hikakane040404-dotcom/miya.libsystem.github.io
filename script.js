@@ -1992,7 +1992,15 @@ async function analyzeShelfPhoto() {
     }
 }
 
-// ─── クライアント直接書誌照合（Google Books + OpenBD 並列高速化） ───
+// ─── クライアント直接書誌照合（CiNii Books + OpenBD 並列超高速化） ───
+function extractClientCoreTitle(title) {
+    let t = String(title || '').trim();
+    t = t.replace(/^(新版|新装版|改訂版|増補改訂版|改訂新版|増補版|決定版|完全版|文庫版|普及版)[\s　・：:／/]*/, '');
+    const parts = t.split(/[\s　：:―—－~～]/).filter(s => s.length > 0);
+    if (parts.length > 1 && parts[0].length >= 3) return parts[0];
+    return t;
+}
+
 function clientBigramSim(a, b) {
     if (!a || !b) return 0;
     if (a === b) return 1;
@@ -2013,41 +2021,46 @@ function clientBigramSim(a, b) {
 function scoreClientCandidate(c, targetTitle, targetAuthor, targetPublisher) {
     const nt = normalizeBookKey(targetTitle);
     const ct = normalizeBookKey(c.title);
+    const coreNt = normalizeBookKey(extractClientCoreTitle(targetTitle));
     let score = 0;
     if (nt && ct) {
         if (nt === ct) score += 100;
-        else if (ct.startsWith(nt) || nt.startsWith(ct)) score += 75;
-        else if (ct.includes(nt) || nt.includes(ct)) score += 55;
+        else if (ct.startsWith(nt) || nt.startsWith(ct)) score += 78;
+        else if (ct.includes(nt) || nt.includes(ct)) score += 58;
+        else if (coreNt && coreNt.length >= 3 && (ct.startsWith(coreNt) || ct.includes(coreNt))) score += 50;
         score += Math.round(clientBigramSim(nt, ct) * 60);
     }
     if (targetAuthor && c.author) {
         const na = normalizeBookKey(targetAuthor);
         const ca = normalizeBookKey(c.author);
-        if (na && ca && (ca.includes(na) || na.includes(ca))) score += 25;
+        if (na && ca && (ca.includes(na) || na.includes(ca))) score += 28;
         else score += Math.round(clientBigramSim(na, ca) * 15);
     }
     if (targetPublisher && c.publisher) {
         const np = normalizeBookKey(targetPublisher);
         const cp = normalizeBookKey(c.publisher);
-        if (np && cp && (cp.includes(np) || np.includes(cp))) score += 10;
+        if (np && cp && (cp.includes(np) || np.includes(cp))) score += 12;
     }
-    if (c.isbn) score += 16;
+    if (c.isbn) score += (c.isbn.length === 13 ? 18 : 14);
     if (c.publishedDate) score += 6;
     if (c.thumbnail) score += 5;
+    if (c.ownerCount > 0) score += Math.min(8, Math.round(Math.log10(c.ownerCount + 1) * 3));
     return score;
 }
 
 function normalizeCandidateObj(c) {
     const pubMatch = String(c.publishedDate || '').match(/(19|20)\d{2}/);
+    const rawPub = Array.isArray(c.publisher) ? c.publisher.join(' / ') : String(c.publisher || '');
     return {
         source: c.source || '',
         isbn: String(c.isbn || '').replace(/[^0-9Xx]/g, ''),
         title: String(c.title || '').trim(),
         author: cleanAuthorName(c.author || ''),
-        publisher: String(c.publisher || '').trim(),
+        publisher: rawPub.trim(),
         publishedDate: pubMatch ? pubMatch[0] : String(c.publishedDate || '').substring(0, 4),
         thumbnail: String(c.thumbnail || '').replace(/^http:/, 'https:'),
         description: String(c.description || '').trim(),
+        ownerCount: Number(c.ownerCount || 0),
         score: c.score || 0
     };
 }
@@ -2056,7 +2069,7 @@ function mergeClientCandidates(listA, listB, targetRec) {
     const byKey = new Map();
     const all = [...(listA || []), ...(listB || [])].map(normalizeCandidateObj).filter(c => c.title);
     all.forEach(c => {
-        const key = c.isbn ? `isbn:${c.isbn}` : `t:${normalizeBookKey(c.title)}`;
+        const key = c.isbn ? `isbn:${c.isbn}` : `t:${normalizeBookKey(c.title)}:${c.publishedDate || ''}`;
         if (!byKey.has(key)) {
             byKey.set(key, { ...c });
         } else {
@@ -2067,6 +2080,7 @@ function mergeClientCandidates(listA, listB, targetRec) {
             if (!ex.publishedDate && c.publishedDate) ex.publishedDate = c.publishedDate;
             if (!ex.thumbnail && c.thumbnail) ex.thumbnail = c.thumbnail;
             if (!ex.description && c.description) ex.description = c.description;
+            if (c.ownerCount > ex.ownerCount) ex.ownerCount = c.ownerCount;
             if (c.source && !ex.source.includes(c.source)) ex.source = ex.source ? `${ex.source} + ${c.source}` : c.source;
         }
     });
@@ -2080,43 +2094,78 @@ function mergeClientCandidates(listA, listB, targetRec) {
     return merged.slice(0, 5);
 }
 
-async function fetchGoogleBooksClient(title, author) {
-    const q = `${title || ''}${author ? ' ' + author : ''}`.trim();
-    if (!q) return [];
+function parseCiNiiItems(json) {
+    const items = (json && json['@graph'] && json['@graph'][0] && json['@graph'][0].items) || [];
+    return items.map(it => {
+        let isbn13 = '';
+        let isbn10 = '';
+        const parts = Array.isArray(it['dcterms:hasPart']) ? it['dcterms:hasPart'] : [];
+        parts.forEach(p => {
+            const rawId = String((p && p['@id']) || p || '');
+            const m = rawId.match(/urn:isbn:([0-9Xx-]+)/i);
+            if (m) {
+                const clean = m[1].replace(/[^0-9Xx]/g, '');
+                if (clean.length === 13 && !isbn13) isbn13 = clean;
+                else if (clean.length === 10 && !isbn10) isbn10 = clean;
+            }
+        });
+        const isbn = isbn13 || isbn10;
+        const pub = Array.isArray(it['dc:publisher']) ? it['dc:publisher'].join(' / ') : (it['dc:publisher'] || '');
+        const dateStr = it['dc:date'] || it['prism:publicationDate'] || '';
+        return normalizeCandidateObj({
+            source: 'CiNii',
+            isbn,
+            title: it.title || '',
+            author: it['dc:creator'] || '',
+            publisher: pub,
+            publishedDate: dateStr,
+            thumbnail: '',
+            description: '',
+            ownerCount: Number(it['cinii:ownerCount'] || 0)
+        });
+    }).filter(x => x.title);
+}
+
+async function fetchCiNiiSingle(paramsObj) {
+    const qs = new URLSearchParams({ format: 'json', count: '8', sortorder: '1', ...paramsObj });
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
+    const timer = setTimeout(() => ctrl.abort(), 7000);
     try {
-        const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=5&printType=books`;
-        const res = await fetch(url, { signal: ctrl.signal });
+        const res = await fetch(`https://ci.nii.ac.jp/books/opensearch/search?${qs.toString()}`, { signal: ctrl.signal });
         if (!res.ok) return [];
         const json = await res.json();
-        if (!json.items || !json.items.length) return [];
-        return json.items.map(it => {
-            const v = it.volumeInfo || {};
-            let isbn = '';
-            if (Array.isArray(v.industryIdentifiers)) {
-                const i13 = v.industryIdentifiers.find(x => x.type === 'ISBN_13');
-                const i10 = v.industryIdentifiers.find(x => x.type === 'ISBN_10');
-                isbn = (i13 && i13.identifier) || (i10 && i10.identifier) || '';
-            }
-            const thumb = v.imageLinks ? (v.imageLinks.thumbnail || v.imageLinks.smallThumbnail || '').replace(/^http:/, 'https:') : '';
-            const fullTitle = v.subtitle ? `${v.title || ''} ${v.subtitle}` : (v.title || '');
-            return normalizeCandidateObj({
-                source: 'Google Books',
-                isbn,
-                title: fullTitle,
-                author: Array.isArray(v.authors) ? v.authors.join(' ') : '',
-                publisher: v.publisher || '',
-                publishedDate: v.publishedDate || '',
-                thumbnail: thumb,
-                description: v.description || ''
-            });
-        }).filter(x => x.title);
+        return parseCiNiiItems(json);
     } catch (e) {
         return [];
     } finally {
         clearTimeout(timer);
     }
+}
+
+async function fetchCiNiiBooksClient(title, author) {
+    const cleanTitle = String(title || '').trim();
+    const cleanAuthor = String(author || '').trim();
+    if (!cleanTitle) return [];
+
+    // 1. タイトル（＋あれば著者）で検索（通常 50〜350ms で返却）
+    const p1 = { title: cleanTitle };
+    if (cleanAuthor) p1.author = cleanAuthor;
+    let results = await fetchCiNiiSingle(p1);
+
+    // 2. ヒットが少ない・ISBNなしの場合はコアタイトル（新版・副題除去）＆著者なしでも検索
+    const hasIsbn = results.some(r => r.isbn);
+    if (results.length === 0 || !hasIsbn) {
+        const core = extractClientCoreTitle(cleanTitle);
+        const fallbackCalls = [];
+        if (cleanAuthor) fallbackCalls.push(fetchCiNiiSingle({ title: core }));
+        else if (core !== cleanTitle) fallbackCalls.push(fetchCiNiiSingle({ title: core }));
+        if (fallbackCalls.length === 0) {
+            fallbackCalls.push(fetchCiNiiSingle({ q: `${core}${cleanAuthor ? ' ' + cleanAuthor : ''}` }));
+        }
+        const extra = (await Promise.all(fallbackCalls)).flat();
+        results = results.concat(extra);
+    }
+    return results;
 }
 
 async function enrichWithOpenBDClient(candidates) {
@@ -2189,52 +2238,58 @@ function applyBestCandidateToShelfItem(item, candidates, keepEditingState) {
 async function enrichShelfItemsProgressively(targetItems) {
     if (!targetItems || !targetItems.length) return;
 
-    // Pass 1: ブラウザから直接 Google Books を全冊一斉並列検索（約1〜2秒）
-    const gbLists = await Promise.all(
-        targetItems.map(it => fetchGoogleBooksClient(it.recognized.title, it.recognized.author))
-    );
+    try {
+        // Pass 1: ブラウザから直接 CiNii Books を全冊一斉並列検索（約 0.3〜0.8秒・CORS対応・429なし）
+        const ciniiLists = await Promise.all(
+            targetItems.map(it => fetchCiNiiBooksClient(it.recognized.title, it.recognized.author))
+        );
 
-    // 見つかった全候補を OpenBD で1回まとめて補完
-    const flatGb = gbLists.flat();
-    await enrichWithOpenBDClient(flatGb);
+        // 見つかった全候補を OpenBD で1回まとめて表紙・説明・発行年補完（約 0.2秒）
+        const flatCiNii = ciniiLists.flat();
+        await enrichWithOpenBDClient(flatCiNii);
 
-    // 結果を反映し、ISBN＋発行年が両方取れてスコア十分な本は即確定、不足分だけ NDL 補完リストへ
-    const needNdlItems = [];
-    targetItems.forEach((it, idx) => {
-        if (!shelfState.items.includes(it)) return;
-        applyBestCandidateToShelfItem(it, gbLists[idx], true);
-        const top = it.candidates[0];
-        const isComplete = Boolean(top && top.score >= 55 && top.isbn && top.publishedDate);
-        if (isComplete) {
-            it.searching = false;
-        } else {
-            needNdlItems.push(it);
-        }
-    });
-    renderShelfList();
-
-    // Pass 2: ISBN・発行年が不足している本だけ、1回の GAS 呼び出し（NDL専用並列）でまとめて補完
-    if (needNdlItems.length > 0) {
-        const ndlPayload = needNdlItems.map(it => ({
-            title: it.recognized.title,
-            author: it.recognized.author,
-            publisher: it.recognized.publisher,
-            confidence: it.recognized.confidence
-        }));
-        const ndlRes = await callGAS('searchBooksByTitlesBulk', {
-            items: ndlPayload,
-            ndlOnly: true
-        }, { timeoutMs: 35000 });
-
-        const results = (ndlRes && ndlRes.success && Array.isArray(ndlRes.results)) ? ndlRes.results : [];
-        needNdlItems.forEach((it, idx) => {
+        // 結果を即反映し、ISBN＋発行年が取れた本はこの瞬間に確定完了！
+        const needNdlItems = [];
+        targetItems.forEach((it, idx) => {
             if (!shelfState.items.includes(it)) return;
-            const entry = results[idx];
-            if (entry && Array.isArray(entry.candidates) && entry.candidates.length > 0) {
-                applyBestCandidateToShelfItem(it, entry.candidates, false);
+            applyBestCandidateToShelfItem(it, ciniiLists[idx], true);
+            const top = it.candidates[0];
+            const isComplete = Boolean(top && top.score >= 45 && top.isbn);
+            if (isComplete) {
+                it.searching = false;
+            } else {
+                needNdlItems.push(it);
+            }
+        });
+        renderShelfList();
+
+        // Pass 2: CiNii で ISBN が取れなかった本だけ、NDL の 429/ハングを避けて1冊ずつ安全に補完（最大3冊）
+        const fallbackTargets = needNdlItems.slice(0, 3);
+        for (const it of fallbackTargets) {
+            if (!shelfState.items.includes(it)) continue;
+            const ndlRes = await callGAS('searchBooksByTitlesBulk', {
+                items: [{
+                    title: it.recognized.title,
+                    author: it.recognized.author,
+                    publisher: it.recognized.publisher,
+                    confidence: it.recognized.confidence
+                }],
+                ndlOnly: true
+            }, { timeoutMs: 18000 });
+
+            const cands = (ndlRes && ndlRes.success && ndlRes.results && ndlRes.results[0])
+                ? (ndlRes.results[0].candidates || []) : [];
+            if (cands.length > 0) {
+                applyBestCandidateToShelfItem(it, cands, false);
             }
             it.searching = false;
-        });
+            renderShelfList();
+        }
+    } catch (err) {
+        console.warn('enrichShelfItemsProgressively error:', err);
+    } finally {
+        // 途中で失敗・スキップされた項目も検索中スピナーを確実に解除
+        targetItems.forEach(it => { it.searching = false; });
         renderShelfList();
     }
 }
@@ -2529,17 +2584,19 @@ async function researchShelfItem(uid) {
     it.searching = true;
     renderShelfList();
 
-    // ブラウザ直接Google Books + GAS経由NDLを並列実行して高速＆網羅的に再検索
-    const [gbCands, ndlRes] = await Promise.all([
-        fetchGoogleBooksClient(q, ''),
-        callGAS('searchBooksByTitlesBulk', { items: [{ title: q }], ndlOnly: true }, { timeoutMs: 25000 })
-    ]);
-    await enrichWithOpenBDClient(gbCands);
-    const ndlCands = (ndlRes && ndlRes.success && ndlRes.results && ndlRes.results[0])
-        ? (ndlRes.results[0].candidates || []) : [];
+    // ブラウザ直接CiNii Books（超高速）でまず検索し、見つからなければNDLにも補完問い合わせ
+    let ciniiCands = await fetchCiNiiBooksClient(q, '');
+    await enrichWithOpenBDClient(ciniiCands);
+
+    let ndlCands = [];
+    if (!ciniiCands.some(c => c.isbn)) {
+        const ndlRes = await callGAS('searchBooksByTitlesBulk', { items: [{ title: q }], ndlOnly: true }, { timeoutMs: 18000 });
+        ndlCands = (ndlRes && ndlRes.success && ndlRes.results && ndlRes.results[0])
+            ? (ndlRes.results[0].candidates || []) : [];
+    }
 
     it.searching = false;
-    const merged = mergeClientCandidates(gbCands, ndlCands, { title: q, author: '', publisher: '' });
+    const merged = mergeClientCandidates(ciniiCands, ndlCands, { title: q, author: '', publisher: '' });
 
     if (merged.length > 0) {
         it.candidates = merged;

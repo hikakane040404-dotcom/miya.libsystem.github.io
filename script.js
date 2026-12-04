@@ -2,25 +2,66 @@
 const GAS_API_URL = "https://script.google.com/macros/s/AKfycbw20V6S4AePIJDe8FtddGlA9FmLC29okGDjvlWue4TXiUrRw7oHKtksYC51XAAYli-t0w/exec";
 
 
-// API Client (強化版)
-async function callGAS(command, data = {}) {
+// API Client (強化版: タイムアウト & キャンセル対応)
+async function callGAS(command, data = {}, options = {}) {
+    const timeoutMs = options.timeoutMs || 45000;
+    const controller = new AbortController();
+    let timedOut = false;
+    let userAborted = false;
+
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeoutMs);
+
+    const onExternalAbort = () => {
+        userAborted = true;
+        controller.abort();
+    };
+    if (options.signal) {
+        if (options.signal.aborted) {
+            clearTimeout(timer);
+            return { success: false, code: 'ABORTED', message: '処理をキャンセルしました' };
+        }
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
     try {
         console.log(`Sending command: ${command}`, data);
         const response = await fetch(GAS_API_URL, {
             method: 'POST',
-            body: JSON.stringify({ command, data })
+            body: JSON.stringify({ command, data }),
+            signal: controller.signal
         });
 
         if (!response.ok) {
             throw new Error(`HTTP Error: ${response.status}`);
         }
 
-        const resData = await response.json();
+        const text = await response.text();
+        let resData;
+        try {
+            resData = JSON.parse(text);
+        } catch (parseErr) {
+            console.error('Non-JSON response from GAS:', text.substring(0, 200));
+            return { success: false, message: 'サーバーから予期しない応答が返りました。GASの最新デプロイを確認してください。' };
+        }
         console.log(`Response received:`, resData);
         return resData || { success: false, message: "返信が空でした" };
     } catch (err) {
+        if (userAborted) {
+            return { success: false, code: 'ABORTED', message: '処理をキャンセルしました' };
+        }
+        if (timedOut || (err && err.name === 'AbortError')) {
+            return { success: false, code: 'TIMEOUT', message: `サーバーからの応答がタイムアウトしました（${Math.round(timeoutMs / 1000)}秒）。時間をおいて再試行してください。` };
+        }
         console.error("API Connection Error:", err);
         return { success: false, message: "通信エラーが発生しました: " + err.toString() };
+    } finally {
+        clearTimeout(timer);
+        if (options.signal) {
+            options.signal.removeEventListener('abort', onExternalAbort);
+        }
     }
 }
 
@@ -104,7 +145,7 @@ window.addEventListener('DOMContentLoaded', async function () {
         });
         dropzone.addEventListener('drop', (e) => {
             const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-            if (file && file.type && file.type.startsWith('image/')) {
+            if (file && ((file.type && file.type.startsWith('image/')) || /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(file.name || ''))) {
                 loadShelfPhotoFile(file);
             }
         });
@@ -1487,8 +1528,12 @@ window.openDetail = openDetail;
 // ========================================
 const shelfState = {
     photoDataUrl: null,
+    photoMimeType: 'image/jpeg',
+    photoPreviewable: true,
     items: [],
     analyzing: false,
+    abortController: null,
+    elapsedTimer: null,
     modelUsed: '',
     uidSeq: 1
 };
@@ -1592,13 +1637,22 @@ function openShelfAddMorePhoto() {
 
 function resetShelfPhoto() {
     shelfState.photoDataUrl = null;
+    shelfState.photoMimeType = 'image/jpeg';
+    shelfState.photoPreviewable = true;
     const camIn = document.getElementById('shelf-cam-input');
     const fileIn = document.getElementById('shelf-file-input');
     if (camIn) camIn.value = '';
     if (fileIn) fileIn.value = '';
     document.getElementById('shelf-upload-placeholder').style.display = 'block';
     document.getElementById('shelf-preview-wrap').style.display = 'none';
-    document.getElementById('shelf-preview-img').src = '';
+    const conv = document.getElementById('shelf-converting-msg');
+    if (conv) conv.style.display = 'none';
+    const imgEl = document.getElementById('shelf-preview-img');
+    if (imgEl) { imgEl.src = ''; imgEl.style.display = 'block'; }
+    const heicFb = document.getElementById('shelf-heic-fallback');
+    if (heicFb) heicFb.style.display = 'none';
+    const rotBtn = document.getElementById('shelf-rotate-btn');
+    if (rotBtn) rotBtn.style.display = 'inline-flex';
     const btn = document.getElementById('shelf-analyze-btn');
     if (btn) btn.disabled = true;
 }
@@ -1618,29 +1672,149 @@ function onShelfPhotoSelect(input) {
     loadShelfPhotoFile(file);
 }
 
-function loadShelfPhotoFile(file) {
-    showShelfError('');
-    const reader = new FileReader();
-    reader.onload = function (e) {
-        compressShelfImage(e.target.result, 0, (compressedUrl) => {
-            shelfState.photoDataUrl = compressedUrl;
-            document.getElementById('shelf-preview-img').src = compressedUrl;
-            document.getElementById('shelf-upload-placeholder').style.display = 'none';
-            document.getElementById('shelf-preview-wrap').style.display = 'flex';
-            const btn = document.getElementById('shelf-analyze-btn');
-            if (btn) btn.disabled = false;
+function isHeicFile(file) {
+    const name = String((file && file.name) || '').toLowerCase();
+    const type = String((file && file.type) || '').toLowerCase();
+    return /\.(heic|heif)$/i.test(name) || type.includes('heic') || type.includes('heif');
+}
+
+function ensureHeic2AnyLoaded() {
+    if (typeof window.heic2any === 'function') return Promise.resolve(window.heic2any);
+    if (window._heic2anyPromise) return window._heic2anyPromise;
+    window._heic2anyPromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js';
+        s.async = true;
+        s.onload = () => (typeof window.heic2any === 'function' ? resolve(window.heic2any) : reject(new Error('heic2any load failed')));
+        s.onerror = () => reject(new Error('heic2any script load error'));
+        document.head.appendChild(s);
+    });
+    return window._heic2anyPromise;
+}
+
+function setShelfConvertingUI(visible, text) {
+    const conv = document.getElementById('shelf-converting-msg');
+    const txt = document.getElementById('shelf-converting-text');
+    const ph = document.getElementById('shelf-upload-placeholder');
+    const wrap = document.getElementById('shelf-preview-wrap');
+    if (txt && text) txt.textContent = text;
+    if (conv) conv.style.display = visible ? 'block' : 'none';
+    if (visible) {
+        if (ph) ph.style.display = 'none';
+        if (wrap) wrap.style.display = 'none';
+    }
+}
+
+function applyShelfPreviewImage(dataUrl) {
+    shelfState.photoDataUrl = dataUrl;
+    shelfState.photoMimeType = 'image/jpeg';
+    shelfState.photoPreviewable = true;
+    setShelfConvertingUI(false);
+    const imgEl = document.getElementById('shelf-preview-img');
+    const heicFb = document.getElementById('shelf-heic-fallback');
+    const rotBtn = document.getElementById('shelf-rotate-btn');
+    if (imgEl) { imgEl.src = dataUrl; imgEl.style.display = 'block'; }
+    if (heicFb) heicFb.style.display = 'none';
+    if (rotBtn) rotBtn.style.display = 'inline-flex';
+    document.getElementById('shelf-upload-placeholder').style.display = 'none';
+    document.getElementById('shelf-preview-wrap').style.display = 'flex';
+    const btn = document.getElementById('shelf-analyze-btn');
+    if (btn) btn.disabled = false;
+}
+
+function applyShelfRawHeicFallback(file, dataUrl) {
+    shelfState.photoDataUrl = dataUrl;
+    shelfState.photoMimeType = 'image/heic';
+    shelfState.photoPreviewable = false;
+    setShelfConvertingUI(false);
+    const imgEl = document.getElementById('shelf-preview-img');
+    const heicFb = document.getElementById('shelf-heic-fallback');
+    const heicName = document.getElementById('shelf-heic-name');
+    const rotBtn = document.getElementById('shelf-rotate-btn');
+    if (imgEl) { imgEl.src = ''; imgEl.style.display = 'none'; }
+    if (heicName) heicName.textContent = file.name || 'HEIC画像';
+    if (heicFb) heicFb.style.display = 'block';
+    if (rotBtn) rotBtn.style.display = 'none';
+    document.getElementById('shelf-upload-placeholder').style.display = 'none';
+    document.getElementById('shelf-preview-wrap').style.display = 'flex';
+    const btn = document.getElementById('shelf-analyze-btn');
+    if (btn) btn.disabled = false;
+}
+
+function readBlobAsDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (e) => resolve(e.target.result);
+        reader.onerror = () => reject(new Error('FileReader error'));
+        reader.readAsDataURL(blob);
+    });
+}
+
+async function convertHeicAndLoad(file) {
+    setShelfConvertingUI(true, 'iPhone写真 (HEIC) をJPEGに変換しています...');
+    try {
+        const heic2any = await ensureHeic2AnyLoaded();
+        const converted = await heic2any({
+            blob: file,
+            toType: 'image/jpeg',
+            quality: 0.85
         });
-    };
-    reader.readAsDataURL(file);
+        const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+        const dataUrl = await readBlobAsDataUrl(jpegBlob);
+        compressShelfImage(dataUrl, 0, applyShelfPreviewImage, () => {
+            setShelfConvertingUI(false);
+            showShelfError('<b>画像の読み込みに失敗しました。</b>JPEG/PNG形式に変換してからお試しください。');
+            resetShelfPhoto();
+        });
+    } catch (err) {
+        console.warn('HEIC browser conversion failed, trying direct Gemini HEIC upload:', err);
+        // 変換ライブラリが使えない場合でも 4.5MB 以下なら Gemini へ直接 HEIC 送信可能
+        if (file.size && file.size <= 4.5 * 1024 * 1024) {
+            try {
+                const rawUrl = await readBlobAsDataUrl(file);
+                applyShelfRawHeicFallback(file, rawUrl);
+                return;
+            } catch (e2) { }
+        }
+        setShelfConvertingUI(false);
+        showShelfError('<b>HEIC画像の読み込みに失敗しました。</b><br>ファイルサイズが大きいか変換に対応していない形式です。iPhoneの「設定 → カメラ → フォーマット → 互換性優先」にするか、JPEG形式で保存してからお試しください。');
+        resetShelfPhoto();
+    }
+}
+
+async function loadShelfPhotoFile(file) {
+    showShelfError('');
+    if (isHeicFile(file)) {
+        await convertHeicAndLoad(file);
+        return;
+    }
+
+    setShelfConvertingUI(true, '画像を読み込んで最適化しています...');
+    try {
+        const dataUrl = await readBlobAsDataUrl(file);
+        compressShelfImage(
+            dataUrl,
+            0,
+            applyShelfPreviewImage,
+            async () => {
+                // 拡張子が .jpg 等でも中身が HEIC のケースがあるため自動フォールバック
+                await convertHeicAndLoad(file);
+            }
+        );
+    } catch (e) {
+        setShelfConvertingUI(false);
+        toast('画像の読み込みに失敗しました');
+        resetShelfPhoto();
+    }
 }
 
 /**
- * スマホの高解像度写真を背表紙が読める画質を保ちつつリサイズ＆圧縮（最大長辺1600px）
+ * スマホの高解像度写真を背表紙が読める画質を保ちつつリサイズ＆圧縮（最大長辺1280px）
  */
-function compressShelfImage(dataUrl, rotateDeg, callback) {
+function compressShelfImage(dataUrl, rotateDeg, callback, onError) {
     const img = new Image();
     img.onload = function () {
-        const MAX_DIM = 1600;
+        const MAX_DIM = 1280;
         let w = img.naturalWidth || img.width;
         let h = img.naturalHeight || img.height;
         const scale = Math.min(1, MAX_DIM / Math.max(w, h));
@@ -1660,16 +1834,17 @@ function compressShelfImage(dataUrl, rotateDeg, callback) {
         ctx.rotate(rad);
         ctx.drawImage(img, -w / 2, -h / 2, w, h);
 
-        callback(canvas.toDataURL('image/jpeg', 0.86));
+        callback(canvas.toDataURL('image/jpeg', 0.80));
     };
     img.onerror = function () {
-        toast('画像の読み込みに失敗しました');
+        if (typeof onError === 'function') onError();
+        else toast('画像の読み込みに失敗しました');
     };
     img.src = dataUrl;
 }
 
 function rotateShelfPhoto() {
-    if (!shelfState.photoDataUrl) return;
+    if (!shelfState.photoDataUrl || !shelfState.photoPreviewable) return;
     compressShelfImage(shelfState.photoDataUrl, 90, (rotatedUrl) => {
         shelfState.photoDataUrl = rotatedUrl;
         document.getElementById('shelf-preview-img').src = rotatedUrl;
@@ -1677,7 +1852,7 @@ function rotateShelfPhoto() {
 }
 
 function openShelfLightbox() {
-    if (!shelfState.photoDataUrl) return;
+    if (!shelfState.photoDataUrl || !shelfState.photoPreviewable) return;
     const lb = document.getElementById('shelf-photo-lightbox');
     const img = document.getElementById('shelf-lightbox-img');
     if (img) img.src = shelfState.photoDataUrl;
@@ -1698,24 +1873,60 @@ function setShelfLoadingProgress(percent, title, sub) {
     if (s && sub !== undefined) s.textContent = sub;
 }
 
+function startShelfElapsedTimer() {
+    stopShelfElapsedTimer();
+    const start = Date.now();
+    const el = document.getElementById('shelf-loading-elapsed');
+    if (el) el.textContent = '経過時間: 0秒';
+    shelfState.elapsedTimer = setInterval(() => {
+        const sec = Math.floor((Date.now() - start) / 1000);
+        if (el) el.textContent = `経過時間: ${sec}秒`;
+    }, 1000);
+}
+
+function stopShelfElapsedTimer() {
+    if (shelfState.elapsedTimer) {
+        clearInterval(shelfState.elapsedTimer);
+        shelfState.elapsedTimer = null;
+    }
+}
+
+function cancelShelfAnalyze() {
+    if (shelfState.abortController) {
+        try { shelfState.abortController.abort(); } catch (e) { }
+        shelfState.abortController = null;
+    }
+    stopShelfElapsedTimer();
+    shelfState.analyzing = false;
+    showShelfUploadStep();
+    toast('解析をキャンセルしました');
+}
+
 async function analyzeShelfPhoto() {
     if (!shelfState.photoDataUrl || shelfState.analyzing) return;
 
     shelfState.analyzing = true;
+    shelfState.abortController = new AbortController();
+    const signal = shelfState.abortController.signal;
+
     showShelfError('');
     document.getElementById('shelf-step-upload').style.display = 'none';
     document.getElementById('shelf-step-review').style.display = 'none';
     document.getElementById('shelf-loading').style.display = 'flex';
-    setShelfLoadingProgress(18, '1/2 AIが本棚の背表紙を読み取っています...', 'タイトル・著者・出版社を抽出中（数秒〜十数秒）');
+    setShelfLoadingProgress(18, '1/2 AIが本棚の背表紙を読み取っています...', 'タイトル・著者・出版社を抽出中（通常5〜15秒）');
+    startShelfElapsedTimer();
 
     try {
-        // Step 1: Gemini Vision API で背表紙リスト抽出
+        // Step 1: Gemini Vision API で背表紙リスト抽出（最大55秒タイムアウト）
         const ocrRes = await callGAS('recognizeBookshelf', {
             base64: shelfState.photoDataUrl,
-            mimeType: 'image/jpeg'
-        });
+            mimeType: shelfState.photoMimeType || 'image/jpeg'
+        }, { timeoutMs: 55000, signal });
+
+        if (signal.aborted) return;
 
         if (!ocrRes || !ocrRes.success) {
+            if (ocrRes && ocrRes.code === 'ABORTED') return;
             if (ocrRes && ocrRes.code === 'NO_API_KEY') {
                 showShelfError(
                     `<b><i class="fas fa-key"></i> Gemini APIキーの初期設定が必要です</b>` +
@@ -1729,6 +1940,7 @@ async function analyzeShelfPhoto() {
             } else {
                 showShelfError(`<b><i class="fas fa-exclamation-triangle"></i> 解析エラー:</b> ${escHtml((ocrRes && ocrRes.message) || '通信に失敗しました')}`);
             }
+            stopShelfElapsedTimer();
             shelfState.analyzing = false;
             showShelfUploadStep();
             return;
@@ -1739,28 +1951,34 @@ async function analyzeShelfPhoto() {
 
         if (recognizedBooks.length === 0) {
             showShelfError('<b><i class="fas fa-info-circle"></i> 本のタイトルを読み取れませんでした。</b><br>もう少し本棚に近づき、背表紙の文字が正面からはっきり写るように撮影してみてください。');
+            stopShelfElapsedTimer();
             shelfState.analyzing = false;
             showShelfUploadStep();
             return;
         }
 
-        // Step 2: 抽出されたタイトルを3冊ずつチャンクで書誌照合（Google Books + NDL + OpenBD）
-        const CHUNK_SIZE = 3;
+        // Step 2: 抽出されたタイトルを2冊ずつチャンクで書誌照合（1リクエストを高速化してタイムアウト防止）
+        const CHUNK_SIZE = 2;
         const total = recognizedBooks.length;
         const newItems = [];
 
         for (let i = 0; i < total; i += CHUNK_SIZE) {
+            if (signal.aborted) return;
             const chunk = recognizedBooks.slice(i, i + CHUNK_SIZE);
             const doneCount = Math.min(i + chunk.length, total);
-            const pct = 28 + Math.round((i / total) * 67);
+            const pct = 30 + Math.round((i / total) * 65);
             setShelfLoadingProgress(
                 pct,
                 `2/2 書誌情報・ISBNを検索しています... (${Math.min(i + 1, total)}〜${doneCount} / ${total}冊)`,
-                'Google Books・国立国会図書館(NDL)・OpenBD と照合中'
+                `AI読取完了 (${total}冊) → Google Books / NDL / OpenBD と照合中`
             );
 
-            const searchRes = await callGAS('searchBooksByTitlesBulk', { items: chunk });
-            const matchedList = (searchRes && searchRes.success && searchRes.results) ? searchRes.results : chunk.map(b => ({ recognized: b, candidates: [] }));
+            const searchRes = await callGAS('searchBooksByTitlesBulk', { items: chunk }, { timeoutMs: 35000, signal });
+            if (signal.aborted) return;
+
+            const matchedList = (searchRes && searchRes.success && searchRes.results)
+                ? searchRes.results
+                : chunk.map(b => ({ recognized: b, candidates: [] }));
 
             matchedList.forEach(entry => {
                 newItems.push(buildShelfItem(entry.recognized, entry.candidates || []));
@@ -1774,16 +1992,29 @@ async function analyzeShelfPhoto() {
 
         // ミニプレビューに最新写真を反映
         const mini = document.getElementById('shelf-mini-img');
-        if (mini && shelfState.photoDataUrl) mini.src = shelfState.photoDataUrl;
+        if (mini) {
+            if (shelfState.photoPreviewable && shelfState.photoDataUrl) {
+                mini.src = shelfState.photoDataUrl;
+                mini.parentElement.style.display = 'block';
+            } else {
+                mini.parentElement.style.display = 'none';
+            }
+        }
 
+        stopShelfElapsedTimer();
         shelfState.analyzing = false;
+        shelfState.abortController = null;
         showShelfReviewStep();
         toast(`${newItems.length}冊を読み取りました`);
     } catch (err) {
-        console.error('analyzeShelfPhoto error:', err);
-        showShelfError(`<b><i class="fas fa-exclamation-triangle"></i> エラー:</b> ${escHtml(err.toString())}`);
-        shelfState.analyzing = false;
-        showShelfUploadStep();
+        if (!signal.aborted) {
+            console.error('analyzeShelfPhoto error:', err);
+            showShelfError(`<b><i class="fas fa-exclamation-triangle"></i> エラー:</b> ${escHtml(err.toString())}`);
+            stopShelfElapsedTimer();
+            shelfState.analyzing = false;
+            shelfState.abortController = null;
+            showShelfUploadStep();
+        }
     }
 }
 
@@ -2173,3 +2404,69 @@ async function saveShelfBooks() {
         updateShelfSummaryUI();
     }
 }
+
+// ========================================
+// 📱 PWA (Service Worker 登録 & アプリインストール対応)
+// ========================================
+let deferredInstallPrompt = null;
+
+function isStandalonePWA() {
+    return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+}
+
+function isIOSDevice() {
+    return /iphone|ipad|ipod/i.test(window.navigator.userAgent || '');
+}
+
+function initPWA() {
+    // Service Worker 登録（HTTPS / localhost 環境のみ）
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('./sw.js')
+                .then((reg) => console.log('[PWA] Service Worker registered:', reg.scope))
+                .catch((err) => console.warn('[PWA] Service Worker registration failed:', err));
+        });
+    }
+
+    const installBtn = document.getElementById('pwa-install-btn');
+
+    // Chrome / Edge / Android のインストールプロンプトを捕捉
+    window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        if (installBtn && !isStandalonePWA()) {
+            installBtn.style.display = 'inline-flex';
+        }
+    });
+
+    // インストール完了時
+    window.addEventListener('appinstalled', () => {
+        deferredInstallPrompt = null;
+        if (installBtn) installBtn.style.display = 'none';
+        toast('アプリをホーム画面に追加しました！');
+    });
+
+    // iOS Safari で未インストールの場合も案内ボタンを表示
+    if (installBtn && isIOSDevice() && !isStandalonePWA()) {
+        installBtn.style.display = 'inline-flex';
+    }
+}
+
+async function installPWA() {
+    if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        if (choice && choice.outcome === 'accepted') {
+            toast('ホーム画面に追加しています...');
+        }
+        deferredInstallPrompt = null;
+        return;
+    }
+    if (isIOSDevice()) {
+        alert('【iPhone / iPad でホーム画面に追加する方法】\n\n1. Safari 画面下部の「共有」ボタン（□に↑のアイコン）をタップ\n2. メニュー内の「ホーム画面に追加」を選択\n3. 右上の「追加」をタップするとアプリアイコンが作成されます');
+    } else {
+        alert('ブラウザのメニュー（︙ など）から「アプリをインストール」または「ホーム画面に追加」を選択してください。');
+    }
+}
+
+window.addEventListener('DOMContentLoaded', initPWA);

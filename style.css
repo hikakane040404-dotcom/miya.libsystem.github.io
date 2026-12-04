@@ -42,7 +42,8 @@ body {
     background: var(--bg);
     min-height: 100vh;
     overflow-x: hidden;
-    padding-bottom: calc(var(--nav-height) + 20px);
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: calc(var(--nav-height) + env(safe-area-inset-bottom, 0px) + 20px);
     line-height: 1.6;
 }
 
@@ -433,7 +434,8 @@ header {
     bottom: 0;
     left: 0;
     width: 100%;
-    height: var(--nav-height);
+    height: calc(var(--nav-height) + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     background: rgba(255, 255, 255, 0.95);
     backdrop-filter: blur(20px);
     z-index: 1000;

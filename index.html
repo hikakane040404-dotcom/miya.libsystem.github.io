@@ -3,8 +3,16 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>宮本研 蔵書管理システム</title>
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#fdfbf7">
+    <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+    <link rel="apple-touch-icon" sizes="192x192" href="icon-192.png">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="宮本研蔵書">
     <link
         href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400..900;1,400..900&family=Outfit:wght@300;400;600;700&family=Noto+Sans+JP:wght@300;400;700&display=swap"
         rel="stylesheet">
@@ -148,11 +156,14 @@
                 <h3 style="color:var(--muted);font-size:.82rem;margin-bottom:15px;letter-spacing:.06em">アカウント設定</h3>
                 <div style="display:flex;gap:12px;flex-wrap:wrap">
                     <button class="btn btn-outline" onclick="openProfileEditModal()">
-                        <i class="fas fa-user-edit"></i> 登録情報の変更
+                        <i class="fas fa-user-edit"></i>&nbsp;登録情報の変更
+                    </button>
+                    <button class="btn btn-ai" id="pwa-install-btn" style="display:none" onclick="installPWA()">
+                        <i class="fas fa-mobile-screen-button"></i>&nbsp;ホーム画面に追加 (アプリ化)
                     </button>
                     <button class="btn btn-outline" style="border-color: #fda4af; color: #e11d48;"
                         onclick="confirmDeleteAccount()">
-                        <i class="fas fa-user-times"></i> アカウント削除
+                        <i class="fas fa-user-times"></i>&nbsp;アカウント削除
                     </button>
                 </div>
             </div>
@@ -540,10 +551,20 @@
                         </div>
                     </div>
 
+                    <div id="shelf-converting-msg" style="display:none;padding:24px 12px;color:var(--muted);font-size:.86rem;font-weight:700">
+                        <div class="spinner" style="margin:0 auto 12px"></div>
+                        <span id="shelf-converting-text">HEIC画像を変換しています...</span>
+                    </div>
+
                     <div id="shelf-preview-wrap" class="shelf-preview-wrap" style="display:none">
                         <img id="shelf-preview-img" src="" alt="本棚写真プレビュー">
+                        <div id="shelf-heic-fallback" style="display:none;padding:18px 20px;background:#fff;border:1px solid var(--border);border-radius:14px;color:var(--txt);font-size:.84rem;max-width:360px">
+                            <i class="fas fa-file-image" style="font-size:2rem;color:#6366f1;margin-bottom:8px;display:block"></i>
+                            <div id="shelf-heic-name" style="font-weight:800;margin-bottom:4px;word-break:break-all"></div>
+                            <div style="font-size:.76rem;color:var(--muted)">ブラウザでプレビュー非対応のHEIC形式ですが、そのままAI解析に送信できます</div>
+                        </div>
                         <div class="shelf-preview-tools">
-                            <button type="button" class="btn btn-outline shelf-tool-btn" onclick="rotateShelfPhoto()">
+                            <button type="button" class="btn btn-outline shelf-tool-btn" id="shelf-rotate-btn" onclick="rotateShelfPhoto()">
                                 <i class="fas fa-rotate-right"></i>&nbsp;90°回転
                             </button>
                             <button type="button" class="btn btn-outline shelf-tool-btn" onclick="resetShelfPhoto()">
@@ -554,11 +575,11 @@
                 </div>
 
                 <input type="file" id="shelf-cam-input" accept="image/*" capture="environment" onchange="onShelfPhotoSelect(this)" style="display:none">
-                <input type="file" id="shelf-file-input" accept="image/*" onchange="onShelfPhotoSelect(this)" style="display:none">
+                <input type="file" id="shelf-file-input" accept="image/*,.heic,.heif" onchange="onShelfPhotoSelect(this)" style="display:none">
 
                 <div class="shelf-tips">
                     <i class="fas fa-lightbulb"></i>
-                    <span><b>認識精度を上げるコツ:</b> 背表紙の文字が正面から読めるように撮影し、1枚あたり10〜20冊程度に分けて撮ると高精度に読み取れます。</span>
+                    <span><b>認識精度を上げるコツ:</b> 背表紙の文字が正面から読めるように撮影し、1枚あたり10〜20冊程度に分けて撮ると高精度に読み取れます（iPhoneのHEIC形式にも対応）。</span>
                 </div>
 
                 <div class="shelf-step1-actions">
@@ -579,6 +600,10 @@
                 <div class="shelf-progress-track">
                     <div id="shelf-progress-bar" class="shelf-progress-bar" style="width:15%"></div>
                 </div>
+                <div id="shelf-loading-elapsed" style="margin-top:10px;font-size:.76rem;color:var(--muted)">経過時間: 0秒</div>
+                <button type="button" class="btn btn-outline" style="margin-top:16px" onclick="cancelShelfAnalyze()">
+                    <i class="fas fa-times"></i>&nbsp;キャンセル
+                </button>
             </div>
 
             <!-- Step 2: 認識結果の確認・修正 -->

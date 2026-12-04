@@ -1809,12 +1809,12 @@ async function loadShelfPhotoFile(file) {
 }
 
 /**
- * スマホの高解像度写真を背表紙が読める画質を保ちつつリサイズ＆圧縮（最大長辺1280px）
+ * スマホの高解像度写真を背表紙が読める画質を保ちつつリサイズ＆圧縮（最大長辺1024px・高速送信）
  */
 function compressShelfImage(dataUrl, rotateDeg, callback, onError) {
     const img = new Image();
     img.onload = function () {
-        const MAX_DIM = 1280;
+        const MAX_DIM = 1024;
         let w = img.naturalWidth || img.width;
         let h = img.naturalHeight || img.height;
         const scale = Math.min(1, MAX_DIM / Math.max(w, h));
@@ -1834,7 +1834,7 @@ function compressShelfImage(dataUrl, rotateDeg, callback, onError) {
         ctx.rotate(rad);
         ctx.drawImage(img, -w / 2, -h / 2, w, h);
 
-        callback(canvas.toDataURL('image/jpeg', 0.80));
+        callback(canvas.toDataURL('image/jpeg', 0.78));
     };
     img.onerror = function () {
         if (typeof onError === 'function') onError();
@@ -1957,37 +1957,8 @@ async function analyzeShelfPhoto() {
             return;
         }
 
-        // Step 2: 抽出されたタイトルを2冊ずつチャンクで書誌照合（1リクエストを高速化してタイムアウト防止）
-        const CHUNK_SIZE = 2;
-        const total = recognizedBooks.length;
-        const newItems = [];
-
-        for (let i = 0; i < total; i += CHUNK_SIZE) {
-            if (signal.aborted) return;
-            const chunk = recognizedBooks.slice(i, i + CHUNK_SIZE);
-            const doneCount = Math.min(i + chunk.length, total);
-            const pct = 30 + Math.round((i / total) * 65);
-            setShelfLoadingProgress(
-                pct,
-                `2/2 書誌情報・ISBNを検索しています... (${Math.min(i + 1, total)}〜${doneCount} / ${total}冊)`,
-                `AI読取完了 (${total}冊) → Google Books / NDL / OpenBD と照合中`
-            );
-
-            const searchRes = await callGAS('searchBooksByTitlesBulk', { items: chunk }, { timeoutMs: 35000, signal });
-            if (signal.aborted) return;
-
-            const matchedList = (searchRes && searchRes.success && searchRes.results)
-                ? searchRes.results
-                : chunk.map(b => ({ recognized: b, candidates: [] }));
-
-            matchedList.forEach(entry => {
-                newItems.push(buildShelfItem(entry.recognized, entry.candidates || []));
-            });
-        }
-
-        setShelfLoadingProgress(100, '完了しました！', `${newItems.length}冊の候補を作成しました`);
-
-        // 既存リストに追加（別の写真を追加した場合も保持）
+        // AI読取完了！即座に確認リストを表示し、書誌照合（Google Books直並列 → 必要分のみNDL補完）を裏で段階反映
+        const newItems = recognizedBooks.map(rec => buildShelfItem(rec, [], true));
         shelfState.items = shelfState.items.concat(newItems);
 
         // ミニプレビューに最新写真を反映
@@ -2005,7 +1976,10 @@ async function analyzeShelfPhoto() {
         shelfState.analyzing = false;
         shelfState.abortController = null;
         showShelfReviewStep();
-        toast(`${newItems.length}冊を読み取りました`);
+        toast(`${newItems.length}冊を読み取りました（書誌情報を高速照合中...）`);
+
+        // 非同期プログレッシブ書誌照合を開始（画面操作をブロックしない）
+        enrichShelfItemsProgressively(newItems);
     } catch (err) {
         if (!signal.aborted) {
             console.error('analyzeShelfPhoto error:', err);
@@ -2018,7 +1992,254 @@ async function analyzeShelfPhoto() {
     }
 }
 
-function buildShelfItem(recognized, candidates) {
+// ─── クライアント直接書誌照合（Google Books + OpenBD 並列高速化） ───
+function clientBigramSim(a, b) {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return (a.includes(b) || b.includes(a)) ? 0.6 : 0;
+    const map = {};
+    for (let i = 0; i < a.length - 1; i++) {
+        const bg = a.slice(i, i + 2);
+        map[bg] = (map[bg] || 0) + 1;
+    }
+    let inter = 0;
+    for (let j = 0; j < b.length - 1; j++) {
+        const bg = b.slice(j, j + 2);
+        if (map[bg] > 0) { inter++; map[bg]--; }
+    }
+    return (2 * inter) / ((a.length - 1) + (b.length - 1));
+}
+
+function scoreClientCandidate(c, targetTitle, targetAuthor, targetPublisher) {
+    const nt = normalizeBookKey(targetTitle);
+    const ct = normalizeBookKey(c.title);
+    let score = 0;
+    if (nt && ct) {
+        if (nt === ct) score += 100;
+        else if (ct.startsWith(nt) || nt.startsWith(ct)) score += 75;
+        else if (ct.includes(nt) || nt.includes(ct)) score += 55;
+        score += Math.round(clientBigramSim(nt, ct) * 60);
+    }
+    if (targetAuthor && c.author) {
+        const na = normalizeBookKey(targetAuthor);
+        const ca = normalizeBookKey(c.author);
+        if (na && ca && (ca.includes(na) || na.includes(ca))) score += 25;
+        else score += Math.round(clientBigramSim(na, ca) * 15);
+    }
+    if (targetPublisher && c.publisher) {
+        const np = normalizeBookKey(targetPublisher);
+        const cp = normalizeBookKey(c.publisher);
+        if (np && cp && (cp.includes(np) || np.includes(cp))) score += 10;
+    }
+    if (c.isbn) score += 16;
+    if (c.publishedDate) score += 6;
+    if (c.thumbnail) score += 5;
+    return score;
+}
+
+function normalizeCandidateObj(c) {
+    const pubMatch = String(c.publishedDate || '').match(/(19|20)\d{2}/);
+    return {
+        source: c.source || '',
+        isbn: String(c.isbn || '').replace(/[^0-9Xx]/g, ''),
+        title: String(c.title || '').trim(),
+        author: cleanAuthorName(c.author || ''),
+        publisher: String(c.publisher || '').trim(),
+        publishedDate: pubMatch ? pubMatch[0] : String(c.publishedDate || '').substring(0, 4),
+        thumbnail: String(c.thumbnail || '').replace(/^http:/, 'https:'),
+        description: String(c.description || '').trim(),
+        score: c.score || 0
+    };
+}
+
+function mergeClientCandidates(listA, listB, targetRec) {
+    const byKey = new Map();
+    const all = [...(listA || []), ...(listB || [])].map(normalizeCandidateObj).filter(c => c.title);
+    all.forEach(c => {
+        const key = c.isbn ? `isbn:${c.isbn}` : `t:${normalizeBookKey(c.title)}`;
+        if (!byKey.has(key)) {
+            byKey.set(key, { ...c });
+        } else {
+            const ex = byKey.get(key);
+            if (!ex.isbn && c.isbn) ex.isbn = c.isbn;
+            if (!ex.author && c.author) ex.author = c.author;
+            if (!ex.publisher && c.publisher) ex.publisher = c.publisher;
+            if (!ex.publishedDate && c.publishedDate) ex.publishedDate = c.publishedDate;
+            if (!ex.thumbnail && c.thumbnail) ex.thumbnail = c.thumbnail;
+            if (!ex.description && c.description) ex.description = c.description;
+            if (c.source && !ex.source.includes(c.source)) ex.source = ex.source ? `${ex.source} + ${c.source}` : c.source;
+        }
+    });
+    const merged = Array.from(byKey.values());
+    if (targetRec) {
+        merged.forEach(c => {
+            c.score = scoreClientCandidate(c, targetRec.title, targetRec.author, targetRec.publisher);
+        });
+        merged.sort((a, b) => b.score - a.score);
+    }
+    return merged.slice(0, 5);
+}
+
+async function fetchGoogleBooksClient(title, author) {
+    const q = `${title || ''}${author ? ' ' + author : ''}`.trim();
+    if (!q) return [];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+        const url = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=5&printType=books`;
+        const res = await fetch(url, { signal: ctrl.signal });
+        if (!res.ok) return [];
+        const json = await res.json();
+        if (!json.items || !json.items.length) return [];
+        return json.items.map(it => {
+            const v = it.volumeInfo || {};
+            let isbn = '';
+            if (Array.isArray(v.industryIdentifiers)) {
+                const i13 = v.industryIdentifiers.find(x => x.type === 'ISBN_13');
+                const i10 = v.industryIdentifiers.find(x => x.type === 'ISBN_10');
+                isbn = (i13 && i13.identifier) || (i10 && i10.identifier) || '';
+            }
+            const thumb = v.imageLinks ? (v.imageLinks.thumbnail || v.imageLinks.smallThumbnail || '').replace(/^http:/, 'https:') : '';
+            const fullTitle = v.subtitle ? `${v.title || ''} ${v.subtitle}` : (v.title || '');
+            return normalizeCandidateObj({
+                source: 'Google Books',
+                isbn,
+                title: fullTitle,
+                author: Array.isArray(v.authors) ? v.authors.join(' ') : '',
+                publisher: v.publisher || '',
+                publishedDate: v.publishedDate || '',
+                thumbnail: thumb,
+                description: v.description || ''
+            });
+        }).filter(x => x.title);
+    } catch (e) {
+        return [];
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function enrichWithOpenBDClient(candidates) {
+    const isbns = [...new Set(
+        candidates
+            .filter(c => c.isbn && (!c.thumbnail || !c.publishedDate || !c.publisher || !c.description))
+            .map(c => c.isbn)
+    )].slice(0, 20);
+    if (!isbns.length) return;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    try {
+        const res = await fetch(`https://api.openbd.jp/v1/get?isbn=${isbns.join(',')}`, { signal: ctrl.signal });
+        if (!res.ok) return;
+        const arr = await res.json();
+        const map = {};
+        (arr || []).forEach(item => {
+            if (!item || !item.summary) return;
+            const s = item.summary;
+            let desc = '';
+            try {
+                const texts = item.onix && item.onix.CollateralDetail && item.onix.CollateralDetail.TextContent;
+                if (texts && texts.length) desc = texts[0].Text || '';
+            } catch (e) { }
+            const ym = String(s.pubdate || '').match(/(19|20)\d{2}/);
+            map[String(s.isbn || '').replace(/[^0-9Xx]/g, '')] = {
+                cover: (s.cover || '').replace(/^http:/, 'https:'),
+                publisher: s.publisher || '',
+                pubdate: ym ? ym[0] : '',
+                description: desc
+            };
+        });
+        candidates.forEach(c => {
+            const info = map[c.isbn];
+            if (info) {
+                if (!c.thumbnail && info.cover) c.thumbnail = info.cover;
+                if (!c.publisher && info.publisher) c.publisher = info.publisher;
+                if (!c.publishedDate && info.pubdate) c.publishedDate = info.pubdate;
+                if (!c.description && info.description) c.description = info.description;
+            }
+            if (!c.thumbnail && c.isbn && /^(978|979)\d{10}$/.test(c.isbn)) {
+                c.thumbnail = `https://ndlsearch.ndl.go.jp/thumbnail/${c.isbn}.jpg`;
+            }
+        });
+    } catch (e) {
+        // 補完失敗は無視して続行
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function applyBestCandidateToShelfItem(item, candidates, keepEditingState) {
+    const merged = mergeClientCandidates(item.candidates, candidates, item.recognized);
+    item.candidates = merged;
+    if (item.userTouched) return; // 手動編集済みなら入力内容を上書きしない
+
+    const hasStrongMatch = merged.length > 0 && merged[0].score >= 45;
+    if (hasStrongMatch) {
+        item.selectedCandidateIdx = 0;
+        item.data = { ...merged[0] };
+        const dups = findExistingDuplicates(item.data.isbn, item.data.title);
+        item.checked = dups.length === 0 && Boolean(item.data.title);
+        if (!keepEditingState) item.editing = false;
+    } else if (!keepEditingState) {
+        item.editing = false;
+    }
+}
+
+async function enrichShelfItemsProgressively(targetItems) {
+    if (!targetItems || !targetItems.length) return;
+
+    // Pass 1: ブラウザから直接 Google Books を全冊一斉並列検索（約1〜2秒）
+    const gbLists = await Promise.all(
+        targetItems.map(it => fetchGoogleBooksClient(it.recognized.title, it.recognized.author))
+    );
+
+    // 見つかった全候補を OpenBD で1回まとめて補完
+    const flatGb = gbLists.flat();
+    await enrichWithOpenBDClient(flatGb);
+
+    // 結果を反映し、ISBN＋発行年が両方取れてスコア十分な本は即確定、不足分だけ NDL 補完リストへ
+    const needNdlItems = [];
+    targetItems.forEach((it, idx) => {
+        if (!shelfState.items.includes(it)) return;
+        applyBestCandidateToShelfItem(it, gbLists[idx], true);
+        const top = it.candidates[0];
+        const isComplete = Boolean(top && top.score >= 55 && top.isbn && top.publishedDate);
+        if (isComplete) {
+            it.searching = false;
+        } else {
+            needNdlItems.push(it);
+        }
+    });
+    renderShelfList();
+
+    // Pass 2: ISBN・発行年が不足している本だけ、1回の GAS 呼び出し（NDL専用並列）でまとめて補完
+    if (needNdlItems.length > 0) {
+        const ndlPayload = needNdlItems.map(it => ({
+            title: it.recognized.title,
+            author: it.recognized.author,
+            publisher: it.recognized.publisher,
+            confidence: it.recognized.confidence
+        }));
+        const ndlRes = await callGAS('searchBooksByTitlesBulk', {
+            items: ndlPayload,
+            ndlOnly: true
+        }, { timeoutMs: 35000 });
+
+        const results = (ndlRes && ndlRes.success && Array.isArray(ndlRes.results)) ? ndlRes.results : [];
+        needNdlItems.forEach((it, idx) => {
+            if (!shelfState.items.includes(it)) return;
+            const entry = results[idx];
+            if (entry && Array.isArray(entry.candidates) && entry.candidates.length > 0) {
+                applyBestCandidateToShelfItem(it, entry.candidates, false);
+            }
+            it.searching = false;
+        });
+        renderShelfList();
+    }
+}
+
+function buildShelfItem(recognized, candidates, isPendingLookup = false) {
     const rec = {
         title: (recognized && recognized.title) || '',
         author: cleanAuthorName((recognized && recognized.author) || ''),
@@ -2026,17 +2247,7 @@ function buildShelfItem(recognized, candidates) {
         confidence: (recognized && recognized.confidence) || 'medium'
     };
 
-    const cleanCands = (candidates || []).map(c => ({
-        source: c.source || '',
-        isbn: String(c.isbn || '').replace(/[^0-9Xx]/g, ''),
-        title: c.title || '',
-        author: cleanAuthorName(c.author || ''),
-        publisher: c.publisher || '',
-        publishedDate: String(c.publishedDate || '').substring(0, 4),
-        thumbnail: (c.thumbnail || '').replace(/^http:/, 'https:'),
-        description: c.description || '',
-        score: c.score || 0
-    }));
+    const cleanCands = (candidates || []).map(normalizeCandidateObj);
 
     // スコア45以上の最有力候補があれば自動採用、なければ認識結果をベースにする
     const hasStrongMatch = cleanCands.length > 0 && cleanCands[0].score >= 45;
@@ -2064,8 +2275,9 @@ function buildShelfItem(recognized, candidates) {
         selectedCandidateIdx: selectedIdx,
         data,
         searchQuery: rec.title,
-        editing: !hasStrongMatch,
-        searching: false
+        editing: !isPendingLookup && !hasStrongMatch,
+        searching: Boolean(isPendingLookup),
+        userTouched: false
     };
 }
 
@@ -2101,7 +2313,9 @@ function renderShelfList() {
             : `<div class="shelf-item-thumb-ph"><i class="fas fa-book"></i></div>`;
 
         let badgesHtml = `<span class="shelf-badge ${conf.cls}">${conf.label}</span>`;
-        if (matchedSource) {
+        if (item.searching) {
+            badgesHtml += `<span class="shelf-badge shelf-badge-searching"><i class="fas fa-circle-notch fa-spin"></i> 書誌・ISBN照合中...</span>`;
+        } else if (matchedSource) {
             badgesHtml += `<span class="shelf-badge shelf-badge-src"><i class="fas fa-check"></i> ${escHtml(matchedSource)}</span>`;
         } else {
             badgesHtml += `<span class="shelf-badge shelf-badge-nomatch">書誌未一致（認識テキスト使用）</span>`;
@@ -2272,6 +2486,7 @@ function updateShelfQuery(uid, val) {
 function updateShelfField(uid, field, val) {
     const it = shelfState.items.find(x => x.uid === uid);
     if (!it) return;
+    it.userTouched = true;
     it.data[field] = val;
     if (field === 'title') {
         it.searchQuery = val;
@@ -2282,6 +2497,7 @@ function updateShelfField(uid, field, val) {
 function selectShelfCandidate(uid, idxStr) {
     const it = shelfState.items.find(x => x.uid === uid);
     if (!it) return;
+    it.userTouched = true;
     const idx = parseInt(idxStr, 10);
     it.selectedCandidateIdx = idx;
     if (idx >= 0 && it.candidates[idx]) {
@@ -2313,26 +2529,26 @@ async function researchShelfItem(uid) {
     it.searching = true;
     renderShelfList();
 
-    const res = await callGAS('searchBookByTitle', { title: q });
-    it.searching = false;
+    // ブラウザ直接Google Books + GAS経由NDLを並列実行して高速＆網羅的に再検索
+    const [gbCands, ndlRes] = await Promise.all([
+        fetchGoogleBooksClient(q, ''),
+        callGAS('searchBooksByTitlesBulk', { items: [{ title: q }], ndlOnly: true }, { timeoutMs: 25000 })
+    ]);
+    await enrichWithOpenBDClient(gbCands);
+    const ndlCands = (ndlRes && ndlRes.success && ndlRes.results && ndlRes.results[0])
+        ? (ndlRes.results[0].candidates || []) : [];
 
-    if (res && res.success && res.candidates && res.candidates.length > 0) {
-        it.candidates = res.candidates.map(c => ({
-            source: c.source || '',
-            isbn: String(c.isbn || '').replace(/[^0-9Xx]/g, ''),
-            title: c.title || '',
-            author: cleanAuthorName(c.author || ''),
-            publisher: c.publisher || '',
-            publishedDate: String(c.publishedDate || '').substring(0, 4),
-            thumbnail: (c.thumbnail || '').replace(/^http:/, 'https:'),
-            description: c.description || '',
-            score: c.score || 0
-        }));
+    it.searching = false;
+    const merged = mergeClientCandidates(gbCands, ndlCands, { title: q, author: '', publisher: '' });
+
+    if (merged.length > 0) {
+        it.candidates = merged;
         it.selectedCandidateIdx = 0;
-        it.data = { ...it.candidates[0] };
+        it.data = { ...merged[0] };
+        it.userTouched = true;
         const dups = findExistingDuplicates(it.data.isbn, it.data.title);
         it.checked = dups.length === 0;
-        toast(`${it.candidates.length}件の候補が見つかりました`);
+        toast(`${merged.length}件の候補が見つかりました`);
     } else {
         toast('該当する書誌が見つかりませんでした。手動入力のまま登録できます');
     }

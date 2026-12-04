@@ -1913,6 +1913,12 @@ tr:last-child td {
     color: #1d4ed8;
 }
 
+.shelf-badge-searching {
+    background: #eef2ff;
+    color: #4338ca;
+    border: 1px solid #c7d2fe;
+}
+
 .shelf-item-title {
     font-size: 0.94rem;
     font-weight: 800;
